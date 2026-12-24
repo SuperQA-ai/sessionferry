@@ -126,7 +126,7 @@ check 'folders outside home' => sub {
     my $drive = shared();
     my $a = computer('windows', $drive); my $b = computer('macos', $drive);
     put("$a->{pr}/D--work/$S1.jsonl", js({ type => 'user', uuid => uuid(), cwd => 'D:\\work', sessionId => $S1, message => { content => 'x' } }) . "\n");
-    sync($a); my $o = sync($b); like($o, qr/SKIPPED D:\\work.*--map/, 'asks for a folder');
+    sync($a); my $o = sync($b); like($o, qr{! D:\\work \(from .*\) has no place on this computer yet, so it was SKIPPED. Set one with --map}, 'asks for a folder');
     my ($rc) = run($b, 'sync-setup', '--map', 'D:\\work=/opt/jobs'); is($rc, 0, 'map added');
     sync($b); ok(-e "$b->{pr}/-opt-jobs/$S1.jsonl", 'arrives once mapped');
     put("$b->{pr}/-opt-jobs/$S1.jsonl", js({ type => 'user', uuid => uuid(), cwd => '/opt/jobs', sessionId => $S1, message => { content => 'y' } }) . "\n", '>>');
