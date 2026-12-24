@@ -8,11 +8,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        part: ['move.t', 'sync.t ^repo', 'sync.t "^(?!repo)"']
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - run: PATH="/usr/bin:$PATH" perl tests/move.t
-      - run: PATH="/usr/bin:$PATH" perl tests/sync.t
+      - run: PATH="/usr/bin:$PATH" perl tests/${{ matrix.part }}

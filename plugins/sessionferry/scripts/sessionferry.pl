@@ -28,7 +28,7 @@ use IO::Uncompress::Gunzip qw(gunzip);
 use JSON::PP ();
 use POSIX qw(strftime);
 
-our $VERSION = '0.4.0';
+our $VERSION = '0.4.1';
 my $FORMAT    = 1;
 my $KEEP_DAYS = 3650;
 my $UUID      = qr/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/;
@@ -1081,6 +1081,10 @@ sub remember_version {    # the versions a notes file has had, oldest first
 # ---------------------------------------------------------------- sync: send
 sub device_dir { return "$VAULT/devices/$_[0]" }
 
+# Has a file stayed as it was when it was last read? Dates are in whole seconds, so a file that had only just
+# been changed when it was read could have changed again within that second: such a file is always read again.
+sub same_file { my ($was, $s) = @_; return $was && $was->{s} == $s->[7] && $was->{m} == $s->[9] && $was->{m} < ($was->{t} // 0) - 3 }
+
 sub sync_send {
     my ($c, $st) = @_;
     my $inv = inventory();
@@ -1097,10 +1101,11 @@ sub sync_send {
         my ($dir) = $k =~ m{\A([^/]+)/} or next;
         next unless $mine{$dir} && safe_rel($k);
         my $p = $all->{$k};
+        my $now = time;
         my @s = stat $p or next;
         my $was = $st->{sent}{$k};
         my ($b, $h);
-        if ($was && $was->{s} == $s[7] && $was->{m} == $s[9] && -f "$me/b/$was->{b}") { ($b, $h) = @$was{qw(b h)} }
+        if (same_file($was, \@s) && -f "$me/b/$was->{b}") { ($b, $h) = @$was{qw(b h)}; $now = $was->{t} }
         else {
             my $d = eval { slurp($p) };
             if (!defined $d) { push @problems, shown($p) . " couldn't be read"; next }
@@ -1115,7 +1120,7 @@ sub sync_send {
                 $bytes += length $x;
             }
         }
-        $cache{$k} = { s => $s[7], m => $s[9], b => $b, h => $h };
+        $cache{$k} = { s => $s[7], m => $s[9], t => $now, b => $b, h => $h };
         $used{$b} = 1;
         my %e = (p => $k, b => $b, h => $h, t => $s[9]);
         if ($k =~ /\.jsonl$/) { $e{root} = $st->{root}{$1} if $k =~ m{\A[^/]+/($UUID)\.jsonl\z} && $st->{root}{$1} }
@@ -1390,12 +1395,13 @@ my $PACK = 32 * 1024 * 1024;
 
 sub code_hash {    # [hash of the whole file, hashes of its parts]; read only when size or date changed
     my ($st, $p) = @_;
+    my $now = time;
     my @s = stat $p or return;
     my $c = $st->{codeseen}{$p};
-    return $c if $c && $c->{s} == $s[7] && $c->{m} == $s[9];
+    return $c if same_file($c, \@s);
     my $d = eval { slurp($p) } // return;
     my @part = length $d <= $PACK ? () : map { sha256_hex(substr $d, $_ * $PACK, $PACK) } 0 .. int((length($d) - 1) / $PACK);
-    return $st->{codeseen}{$p} = { s => $s[7], m => $s[9], h => sha256_hex($d), @part ? (parts => \@part) : () };
+    return $st->{codeseen}{$p} = { s => $s[7], m => $s[9], t => $now, h => sha256_hex($d), @part ? (parts => \@part) : () };
 }
 
 sub git_state {    # what this repository has committed: branches, tags, stash and the current branch
@@ -1563,7 +1569,7 @@ sub code_receive {
         chmod($e->[3] ? 0755 : 0644, $p);
         utime $e->[2], $e->[2], $p;
         my @s = stat $p;
-        $st->{codeseen}{$p} = { s => $s[7], m => $s[9], h => $e->[1], $e->[4] ? (parts => $e->[4]) : () };
+        $st->{codeseen}{$p} = { s => $s[7], m => $s[9], t => time, h => $e->[1], $e->[4] ? (parts => $e->[4]) : () };
     };
     my $stamp = strftime('%Y%m%d-%H%M%S', localtime);
     my $keep = sub {    # nothing is thrown away: what gets replaced or deleted goes here

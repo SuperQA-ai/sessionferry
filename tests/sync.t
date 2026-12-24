@@ -251,6 +251,14 @@ for my $git (0, 1) { check $git ? 'repo: code' : 'code' => sub {
     start($c, $S2, 'Two'); sync($c); is(git($z, 'rev-parse HEAD'), git($x, 'rev-parse HEAD'), 'older copy catches up'); is(get("$z/draft.txt"), "newer edit on b\n", 'newer file taken'); is(get("$z/mine.txt"), "only here\n", 'its own file stays');
 } }
 
+check 'code: two changes within one second' => sub {    # same size and same date: only reading it again shows the second one
+    my $drive = shared();
+    my $a = real_computer($here, $drive); my $b = real_computer($here eq 'windows' ? 'macos' : $here, $drive); start($a, $S1, 'One');
+    my $at = time + 60; my @f = map { ["$_->{code}/f.txt", "$_->{pr}/" . enc($_->{app}) . '/memory/n.md'] } $a, $b;
+    for my $text ("one\n", "two\n") { for (@{ $f[0] }) { put($_, $text); utime $at, $at, $_ } sync($a) }
+    sync($b); is(get($f[1][0]), "two\n", 'file: the second one arrives'); is(get($f[1][1]), "two\n", 'memory note too');
+};
+
 check 'code: left out when asked, and refused where it is unsafe' => sub {
     my $drive = shared();
     my $a = real_computer($here, $drive, '--no-code'); start($a, $S1, 'One'); put("$a->{code}/secret.txt", 'x'); my $o = sync($a); unlike($o, qr/code/i, '--no-code sends no code');
