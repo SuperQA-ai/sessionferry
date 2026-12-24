@@ -18,6 +18,8 @@ perl "${CLAUDE_PLUGIN_ROOT}/scripts/sessionferry.pl" sync --send-only
 - **"This needs your passphrase once":** the user has to double-click the file it names and type the passphrase there. **Never ask for the passphrase in this chat, never type or pass it yourself, and if the user writes it here, tell them to choose a different one.**
 - **Anything else:** explain the message. Don't delete sync files to get past it unless the user agrees.
 
+If they'd rather click than type, `/sessionferry:open` gives them a window with two buttons.
+
 ## Setting it up, once per computer
 
 1. Tell the user how it works and get their OK: SessionFerry makes a **private** repository called `sessionferry-data` in their own GitHub account (or uses the one their other computer made). Their full conversations and everything in their project folders go there, uncommitted work and files like `.env` included, encrypted on this computer with a passphrase only they know. If they want only the chats, add `--no-code` in the next step.

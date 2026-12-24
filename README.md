@@ -48,29 +48,30 @@ When you continue an old session on a different system, tell Claude, for example
 
 One command sends everything, one command brings it all back: your chats, your project folders exactly as you left them, and Claude's notes. It goes through a private GitHub repository in your own account, encrypted. There's no drive app to install and no server of ours.
 
-**On the computer you're leaving**, in Claude Code:
+**Set it up once on each computer.** In Claude Code:
 
 ```
-/sessionferry:sync
+/sessionferry:open
 ```
 
-**On the other computer**, in a terminal, with the Claude app closed. The first time:
+Or in a terminal, without the plugin:
 
 ```bash
 gh auth login
 gh repo clone SuperQA-ai/sessionferry ~/sessionferry
-perl ~/sessionferry/plugins/sessionferry/scripts/sessionferry.pl pull
+perl ~/sessionferry/plugins/sessionferry/scripts/sessionferry.pl app
 ```
 
-After that:
+That puts a **SessionFerry** icon on your Desktop and opens its window. Choose a passphrase on the first computer and type the same one on the others.
 
-```bash
-perl ~/sessionferry-files/sessionferry.pl pull
-```
+**From then on, there are two buttons:**
 
-Or double-click `sync-sessions` in the `sessionferry-files` folder in your home folder. Open Claude, and carry on where you stopped.
+- **Send from this computer**, before you leave. Claude can stay open.
+- **Get the latest here**, on the other computer. Claude has to close for this, because the app keeps its session list in memory. On a Mac there's a button for it; on Windows, right-click Claude's icon near the clock and choose Quit. The window carries on by itself and opens Claude again.
 
-The first sync asks for a passphrase: choose one on the first computer, type the same one on the others. `pull` needs the Claude app closed, because the app keeps its session list in memory. It also sends what's new on that computer, so running it on both is always enough.
+It also sends what's new on that computer, so nothing gets left behind. Nothing syncs until you click.
+
+The window is a page that this script serves to your own computer only, and it closes itself 15 minutes after you close the page. Prefer a terminal? `perl ~/sessionferry-files/sessionferry.pl push` and `pull` do the same, and so does `/sessionferry:sync` for sending.
 
 **What comes along**
 

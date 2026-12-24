@@ -9,6 +9,7 @@
 #   sessionferry.pl sync-setup --github | --repo URL | --folder SHARED [--map OTHER=HERE ...] [--project PATH ...]
 #   sessionferry.pl sync   [--send-only]
 #   sessionferry.pl push | pull      the same, setting up GitHub sync first if needed
+#   sessionferry.pl app              puts an icon on the Desktop and opens the window
 #
 # Unofficial. It relies on how Claude stores sessions today, which is not documented.
 use strict;
@@ -28,7 +29,7 @@ use IO::Uncompress::Gunzip qw(gunzip);
 use JSON::PP ();
 use POSIX qw(strftime);
 
-our $VERSION = '0.4.1';
+our $VERSION = '0.5.0';
 my $FORMAT    = 1;
 my $KEEP_DAYS = 3650;
 my $UUID      = qr/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/;
@@ -54,7 +55,7 @@ my %opt = (map => [], project => [], retention => 1, code => 1);
 my $cmd = shift @ARGV // 'help';
 GetOptionsFromArray(\@ARGV, \%opt,
     'out=s', 'bundle=s', 'plan=s', 'account=s', 'claude-dir=s', 'app-dir=s',
-    'map=s@', 'project=s@', 'retention!', 'no-app', 'with-code', 'code!', 'ignore-running', 'folder=s', 'repo=s', 'github', 'send-only', 'wait') or exit 2;
+    'map=s@', 'project=s@', 'retention!', 'no-app', 'with-code', 'code!', 'ignore-running', 'folder=s', 'repo=s', 'github', 'send-only', 'wait', 'progress', 'passphrase-stdin', 'no-open') or exit 2;
 
 my $CLAUDE = phys($opt{'claude-dir'} || $ENV{CLAUDE_CONFIG_DIR} || "$HOME/.claude");
 
@@ -942,6 +943,7 @@ sub open_vault {    # the passphrase is only ever typed into a terminal, never i
         stop("The sync folder was set up again with another passphrase. Delete ", shown($KEYFILE), " and run this again to type the new one.");
     }
     my $given = $ENV{SESSIONFERRY_PASSPHRASE};    # for the tests
+    if ($opt{'passphrase-stdin'}) { $given = <STDIN>; $given =~ s/[\r\n]+\z// if defined $given; stop("This needs your passphrase once.") unless length($given // '') }    # from the window
     stop("This needs your passphrase once. Double-click  ", shown(launcher_path('sync-sessions')), "  and type it there.") unless defined $given || -t STDIN;
     if ($v) {
         stop("The sync folder has unexpected settings, so it was not used.") if $v->{rounds} < $ROUNDS;
@@ -1087,6 +1089,7 @@ sub same_file { my ($was, $s) = @_; return $was && $was->{s} == $s->[7] && $was-
 
 sub sync_send {
     my ($c, $st) = @_;
+    step('Looking for what changed...');
     my $inv = inventory();
     my $me = device_dir($c->{id});
     make_path("$me/b");
@@ -1136,6 +1139,7 @@ sub sync_send {
         push @records, { (map { $_ => $r->{$_} } qw(account org file title cwd cli archived)), doc => $doc, choice => $st->{choice}{ $r->{file} } };
         $st->{known}{ $r->{file} } = 1;
     }
+    step('Packing your code...');
     my ($code, $cn, $cb, @cp) = $c->{code} // 1 ? code_send($st, $inv, $me, \%used) : ();
     push @problems, @cp;
     my $ix = { format => $FORMAT, tool => $VERSION, os => $OS, home => $NATIVE_HOME, app_dir => $inv->{app} ? chars($inv->{app}) : undef, name => $c->{name}, sources => $code,
@@ -1180,6 +1184,7 @@ sub put_text {    # replace a file only if nothing else changed it since it was 
 
 sub sync_receive {
     my ($c, $st, @from) = @_;
+    step('Bringing in your chats and code...');
     my ($files, $ids) = local_files();
     my $inv = do { local $opt{project} = []; inventory() };
     my $app = $opt{'no-app'} ? undef : $inv->{app};
@@ -1765,7 +1770,7 @@ sub run_easy {    # one command: set up what is missing, then sync
     }
     $opt{ $_[0] } = 1;
     run_sync();
-    system('open', '-a', 'Claude') if $_[0] eq 'wait' && $OS eq 'macos' && $^O eq 'darwin' && !$opt{'ignore-running'};
+    open_claude() if $_[0] eq 'wait';
 }
 
 sub run_sync {
@@ -1774,6 +1779,7 @@ sub run_sync {
     write_launcher('sync-sessions', 'sync --wait') if slurp($0) ne (eval { slurp("$WORK/sessionferry.pl") } // '');    # after a plugin update
     open my $lock, '>', "$WORK/sync.lock" or stop("Couldn't write to ", chars($WORK), ": $!");
     flock $lock, LOCK_EX | LOCK_NB or stop("A sync is already running.");
+    step('Connecting...');
     open_vault($c);
     my $st = -f $STATE ? eval { from_json(slurp($STATE)) } : {};
     stop("Couldn't read ", shown($STATE), ". Delete it to start sync afresh.") unless ref $st eq 'HASH';
@@ -1794,7 +1800,7 @@ sub run_sync {
                 sleep 2;    # let it write its last files
             }
             my @from = others($c);
-            if (@from) { protect_history() if $opt{retention}; sync_receive($c, $st, @from) }
+            if (@from) { protect_history() if $opt{retention}; sync_receive($c, $st, @from); $st->{got}{ $_->{id} } = $_->{created} for @from }
             else { say_("Received:  nothing yet. No other computer has synced to this folder.") }
             spew($STATE, to_json($st));
             sync_send($c, $st);
@@ -1808,9 +1814,372 @@ sub run_sync {
         : "\nDone. " . ($REPO ? '' : 'Let the cloud drive finish before you sync the other computer. ') . 'You can open the Claude app now.');
 }
 
+# ---------------------------------------------------------------- the window
+# A small page in the browser, served by this script to this computer only. Every request needs a random token that
+# only the opened page knows, so neither other computers nor websites in the same browser can use it.
+my $UI = "$WORK/window.json";
+my $REAL = !$ENV{SESSIONFERRY_OS};    # not a test imitating another computer
+
+sub page_part { my $n = shift; our %part; if (!%part) { local $/; my $d = <DATA>; %part = $d =~ /^\@\@ (\w+)\n(.*?)(?=^\@\@ |\z)/msg } return $part{$n} }
+sub step { say_('> ', @_) if $opt{progress} }
+
+sub run_check {    # what the window should show, as one line of JSON
+    my $out = sub { say_('= ' . chars(to_json(shift))) };
+    return $out->({ state => 'setup' }) if !-f $CONF;
+    my $c = load_sync();
+    if (!-f $KEYFILE) {
+        my $v = $REPO ? repo_fetch() : -f phys(bytes($c->{folder})) . '/sessionferry-sync/vault.json';
+        return $out->({ state => 'pass', first => $v ? 0 : 1 });
+    }
+    open_vault($c);
+    my $st = -f $STATE ? eval { from_json(slurp($STATE)) } || {} : {};
+    $out->({ state => 'ready', sent => $st->{index} ? 1 : 0, others => [map { { name => $_->{name}, at => $_->{created}, fresh => ($st->{got}{ $_->{id} } // '') eq $_->{created} ? 0 : 1 } } others($c)] });
+}
+
+sub open_claude {
+    return if !$REAL || $opt{'ignore-running'};
+    if ($OS eq 'macos') { system('open', '-a', 'Claude') }
+    elsif ($OS eq 'windows') { system('powershell.exe', '-NoProfile', '-NonInteractive', '-Command', q{$a = (Get-StartApps | Where-Object Name -eq 'Claude' | Select-Object -First 1).AppID; if ($a) { Start-Process explorer.exe "shell:AppsFolder\$a" }}) }
+}
+
+sub open_page {
+    my $url = shift;
+    return say_("Open  $url") if $opt{'no-open'};
+    local $ENV{MSYS2_ARG_CONV_EXCL} = '*';
+    if ($OS eq 'windows') {    # Edge comes with Windows and can show a page as a plain window
+        my ($edge) = grep { -f } map { "$_/Microsoft/Edge/Application/msedge.exe" } map { phys($_) } grep { $_ } @ENV{'ProgramFiles(x86)', 'PROGRAMFILES'}, 'C:/Program Files (x86)', 'C:/Program Files';
+        my @go = $edge ? ($edge, "--app=$url", '--window-size=500,640', '--no-first-run') : ('rundll32.exe', 'url.dll,FileProtocolHandler', $url);
+        my $pid = fork // return;
+        if (!$pid) { open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null'; exec @go or POSIX::_exit(1) }
+    }
+    else { system($OS eq 'macos' ? 'open' : 'xdg-open', $url) }
+}
+
+sub ask_window {    # talk to a window that is already open
+    my ($w, $path) = @_;
+    my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $w->{port}, Proto => 'tcp', Timeout => 2) or return;
+    print {$s} "POST /api/$path HTTP/1.1\r\nHost: 127.0.0.1:$w->{port}\r\nX-Token: $w->{token}\r\nContent-Length: 2\r\n\r\n{}";
+    my $got = '';
+    while (IO::Select->new($s)->can_read(3) && sysread $s, my $x, 65536) { $got .= $x }
+    return $got =~ /\AHTTP\/1\.1 200 .*?\r\n\r\n(.*)\z/s ? eval { from_json($1) } : undef;
+}
+
+sub run_window {
+    require IO::Socket::INET;
+    require IO::Select;
+    umask 077;
+    make_path($WORK);
+    if (my $w = -f $UI ? eval { from_json(slurp($UI)) } : undef) {
+        my $s = ask_window($w, 'state');
+        if ($s && ($s->{version} eq $VERSION || $s->{job} && $s->{job}{running})) { return open_page("http://127.0.0.1:$w->{port}/#$w->{token}") }
+        ask_window($w, 'quit') if $s;
+    }
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp', Listen => 16) or stop("Couldn't open the window: $!");
+    my ($port, $token) = ($srv->sockport, random_hex(16));
+    spew($UI, to_json({ port => $port, token => $token }));
+    require Sys::Hostname;
+    (my $name = chars(Sys::Hostname::hostname() // $OS)) =~ s/\..*//s;
+    local $SIG{PIPE} = 'IGNORE';
+    my $log = "$WORK/window.log";
+    my ($job, $info, $quit, $idle) = (undef, undef, 0, 0);
+
+    my $start = sub {
+        my ($do, $pass) = @_;
+        my @a = { send => ['push'], get => ['pull'], setup => ['sync-setup', '--github'], check => ['check'] }->{$do};
+        push @{ $a[0] }, '--ignore-running' if $opt{'ignore-running'};
+        pipe my $r, my $w or die "$!\n";
+        my $pid = fork // die "$!\n";
+        if (!$pid) {
+            close $w;
+            close $srv;
+            open STDIN, '<&', $r;
+            open STDOUT, '>', $log;
+            open STDERR, '>&', \*STDOUT;
+            exec $^X, $0, @{ $a[0] }, '--progress', '--passphrase-stdin' or POSIX::_exit(127);
+        }
+        close $r;
+        syswrite $w, encode('UTF-8', $pass) . "\n" if defined $pass;
+        close $w;
+        $job = { do => $do, pid => $pid, since => time, running => 1 };
+    };
+    my $look = sub {    # how the job is doing
+        return if !$job || !$job->{running};
+        my $over = waitpid($job->{pid}, POSIX::WNOHANG()) == $job->{pid};
+        my $code = $?;
+        my @l = grep { /\S/ } split /\r?\n/, chars(eval { slurp($log) } // '');
+        my @s = grep { /^> |^Uploading|^Quit the Claude app/ } @l;
+        $job->{waiting} = @s && $s[-1] =~ /^Quit/ ? 1 : 0;
+        ($job->{stage} = $s[-1] // '') =~ s/^> //;
+        $job->{secs} = time - $job->{since};
+        return if !$over;
+        $job->{running} = $job->{waiting} = 0;
+        $job->{code} = $code ? 1 : 0;
+        ($info) = map { /^= (.*)/ ? eval { from_json(bytes($1)) } : () } @l if $job->{do} eq 'check';
+        my $all = join "\n", @l;
+        $job->{error} = $all =~ /^STOPPED: (.*)/ms ? $1 : 'It stopped unexpectedly. Details are in ' . shown($log) if $code;
+        $job->{lines} = [grep { /^(?:Received|Sent|  )/ && !/nothing new|nothing yet/ } @l];
+        unlink $log if !$code;
+        if ($job->{do} ne 'check' && !$job->{cancelled}) { $job->{after} = 1 }
+    };
+    my $state = sub {
+        $look->();
+        if ($job && !$job->{running} && delete $job->{after}) {    # refresh what the window knows, but keep showing the result
+            my $shown = $job;
+            $start->('check');
+            $job->{instead_of} = $shown;
+        }
+        my $j = $job;
+        if ($j && $j->{instead_of}) { $j->{running} ? ($j = { %{ $j->{instead_of} }, running => 1, stage => 'Finishing...', waiting => 0 }) : ($j = $job = $j->{instead_of}) }
+        return { version => $VERSION, os => $OS, name => $name, info => $info, job => $j ? { map { $_ => $j->{$_} } grep { defined $j->{$_} } qw(do running waiting stage secs code error lines cancelled) } : undef };
+    };
+    my %do = (
+        state => sub { $state->() },
+        start => sub {
+            my $q = shift;
+            $look->();
+            return { busy => 1 } if $job && $job->{running};
+            my $do = $q->{do} // '';
+            return { unknown => 1 } unless $do =~ /\A(?:send|get|setup|check)\z/;
+            $start->($do, !ref $q->{pass} && defined $q->{pass} && $q->{pass} !~ /[\r\n]/ ? $q->{pass} : undef);
+            return { ok => 1 };
+        },
+        cancel => sub { $look->(); if ($job && $job->{running} && $job->{waiting}) { kill 'TERM', $job->{pid}; $job->{cancelled} = 1 } return { ok => 1 } },
+        'close-claude' => sub { $look->(); system('osascript', '-e', 'quit app "Claude"') if $REAL && $OS eq 'macos' && $job && $job->{waiting}; return { ok => 1 } },
+        quit => sub { $look->(); $quit = 1 unless $job && $job->{running}; return { ok => 1 } },
+    );
+    my $answer = sub {
+        my ($head, $body) = @_;
+        my $say = sub { my ($code, $type, $x, @h) = @_; return join "\r\n", "HTTP/1.1 $code", "Content-Type: $type", 'Content-Length: ' . length $x, 'Connection: close', 'Cache-Control: no-store', 'X-Content-Type-Options: nosniff', 'Referrer-Policy: no-referrer', @h, '', $x };
+        my ($how, $path) = $head =~ m{\A(GET|POST) (\S+) HTTP/1\.[01]\r\n} or return $say->('400 Bad Request', 'text/plain', '');
+        my %h = map { /\A([\w-]+):[ \t]*(.*?)[ \t]*\z/ ? (lc $1 => $2) : () } split /\r\n/, $head;
+        return $say->('403 Forbidden', 'text/plain', '') if ($h{host} // '') ne "127.0.0.1:$port" || defined $h{origin} && $h{origin} ne "http://127.0.0.1:$port";
+        if ($how eq 'GET') {
+            return $say->('404 Not Found', 'text/plain', '') if $path ne '/';
+            my $nonce = random_hex(16);
+            (my $p = page_part('page')) =~ s/NONCE/$nonce/g;
+            return $say->('200 OK', 'text/html; charset=utf-8', $p, "Content-Security-Policy: default-src 'none'; style-src 'nonce-$nonce'; script-src 'nonce-$nonce'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+        }
+        return $say->('403 Forbidden', 'text/plain', '') unless same_bytes($h{'x-token'} // '', $token);
+        my $f = $path =~ m{\A/api/([\w-]+)\z} && $do{$1} or return $say->('404 Not Found', 'text/plain', '');
+        my $q = eval { from_json($body) };
+        $idle = 0;
+        return $say->('200 OK', 'application/json', to_json($f->(ref $q eq 'HASH' ? $q : {})));
+    };
+
+    $start->('check');
+    open_page("http://127.0.0.1:$port/#$token");
+    my $sel = IO::Select->new($srv);
+    my %in;
+    while (!$quit) {
+        my $t = time;
+        for my $s ($sel->can_read(2)) {
+            if ($s == $srv) { my $n = $srv->accept or next; $n->blocking(0); $sel->add($n); $in{$n} = ''; next }
+            my $got = sysread $s, my $x, 65536;
+            next if !defined $got && $!{EAGAIN};
+            $in{$s} .= $x if $got;
+            my $done = !$got || length $in{$s} > 65536;
+            if (!$done && $in{$s} =~ /\A(.*?\r\n)\r\n(.*)\z/s) {
+                my ($head, $body) = ($1, $2);
+                my $want = $head =~ /^Content-Length:\s*(\d{1,6})\s*$/mi ? $1 : 0;
+                if (length $body >= $want) {
+                    $s->blocking(1);
+                    my $out = $answer->($head, substr $body, 0, $want);
+                    while (length $out) { my $n = syswrite $s, $out or last; substr($out, 0, $n) = '' }
+                    $done = 1;
+                }
+            }
+            if ($done) { $sel->remove($s); delete $in{$s}; close $s }
+        }
+        $look->();
+        my $passed = time - $t;
+        $idle += $passed > 5 ? 5 : $passed;
+        last if $idle > 900 && !($job && $job->{running});    # the page was closed a while ago
+    }
+    my $w = eval { from_json(slurp($UI)) };
+    unlink $UI if $w && $w->{token} eq $token;
+}
+
+sub run_app {    # put an icon on this computer and open it
+    umask 077;
+    make_path($WORK);
+    write_launcher('sync-sessions', 'sync --wait');
+    my $icon = make_icon();
+    say_("SessionFerry is ready. Its icon:  ", shown($icon));
+    return if !$REAL || $opt{'no-open'};
+    # Opened the way a double-click does, so it doesn't belong to this terminal or to Claude.
+    if ($OS eq 'windows') { chomp(my $n = `cygpath -w '$icon'`); local $ENV{MSYS2_ARG_CONV_EXCL} = '*'; system('explorer.exe', $n) }
+    elsif ($OS eq 'macos') { system('open', $icon) == 0 or stop("Couldn't open $icon") }
+    else { my $pid = fork; if (defined $pid && !$pid) { POSIX::setsid(); open STDIN, '<', '/dev/null'; open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null'; exec $^X, "$WORK/sessionferry.pl", 'window' or POSIX::_exit(1) } }
+}
+
+sub make_icon {
+    require MIME::Base64;
+    my $png = MIME::Base64::decode(page_part('icon'));
+    my $desk = "$HOME/Desktop";
+    if ($OS eq 'windows') {
+        if ($REAL) { my $d = `powershell.exe -NoProfile -NonInteractive -Command "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')"` // ''; $d =~ s/\s+\z//; $desk = phys($d) if $d ne '' }
+        spew("$WORK/sessionferry.ico", pack('v3 C4 v2 V2', 0, 1, 1, 0, 0, 0, 0, 1, 32, length $png, 22) . $png);
+        (my $here = $WORK) =~ s{^([A-Za-z]):}{/\l$1};
+        $here =~ s/'/'\\''/g;
+        spew("$WORK/window.sh", "perl '$here/sessionferry.pl' window\n");
+        chomp(my $git = `cygpath -w / 2>/dev/null` // '');
+        $git =~ s{\\$}{};
+        my $win = sub { my $p = canon(chars(shift), 1); $p =~ s/'/''/g; return "'$p'" };
+        my $hide = -f '/git-bash.exe';
+        my $ps = "\$s = (New-Object -ComObject WScript.Shell).CreateShortcut(" . $win->("$desk/SessionFerry.lnk") . ")\n"
+            . '$s.TargetPath = ' . $win->($hide ? "$git\\git-bash.exe" : "$git\\usr\\bin\\bash.exe") . "\n"
+            . '$s.Arguments = ' . ($hide ? "'--hide --no-cd " : "'--login ") . '"' . ("$here/window.sh" =~ s/'/''/gr) . "\"'\n"
+            . '$s.WorkingDirectory = ' . $win->($HOME) . "\n\$s.WindowStyle = 7\n\$s.Description = 'Sync Claude Code between your computers'\n"
+            . '$s.IconLocation = ' . $win->("$WORK/sessionferry.ico") . "\n\$s.Save()\n";
+        return "$desk/SessionFerry.lnk" if !$REAL;
+        spew("$WORK/icon.ps1", "\xEF\xBB\xBF" . encode('UTF-8', $ps));
+        chomp(my $f = `cygpath -w '$WORK/icon.ps1'`);
+        system('powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $f) == 0 && -f "$desk/SessionFerry.lnk" or stop("Couldn't put the icon on the Desktop.");
+        unlink "$WORK/icon.ps1";
+        return "$desk/SessionFerry.lnk";
+    }
+    (my $here = $WORK) =~ s/'/'\\''/g;
+    if ($OS eq 'macos') {
+        my $app = "$desk/SessionFerry.app";
+        eval { make_path("$app/Contents/MacOS", "$app/Contents/Resources"); 1 } or stop("Couldn't write to the Desktop. Allow it when macOS asks, then run this again.");
+        spew("$app/Contents/Resources/icon.icns", pack('a4 N a4 N', 'icns', 16 + length $png, 'ic08', 8 + length $png) . $png);
+        spew("$app/Contents/Info.plist", qq{<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n}
+            . join('', map { "<key>$_->[0]</key><string>$_->[1]</string>\n" } [CFBundleExecutable => 'SessionFerry'], [CFBundleIdentifier => 'ai.superqa.sessionferry'], [CFBundleName => 'SessionFerry'], [CFBundlePackageType => 'APPL'], [CFBundleIconFile => 'icon'], [CFBundleShortVersionString => $VERSION])
+            . "<key>LSUIElement</key><true/>\n</dict></plist>\n");
+        # Finder starts programs with a short PATH, without Homebrew's gh. The window runs on after this ends, so the icon works again next time.
+        spew("$app/Contents/MacOS/SessionFerry", "#!/bin/bash\nexport PATH=\"/opt/homebrew/bin:/usr/local/bin:\$HOME/.local/bin:\$PATH\"\nnohup /usr/bin/perl '$here/sessionferry.pl' window >/dev/null 2>&1 &\n");
+        chmod 0755, "$app/Contents/MacOS/SessionFerry";
+        return $app;
+    }
+    my $menu = ($ENV{XDG_DATA_HOME} || "$HOME/.local/share") . '/applications';
+    make_path($menu);
+    spew("$WORK/icon.png", $png);
+    (my $x = "$WORK/sessionferry.pl") =~ s/(["`\$\\])/\\$1/g;
+    spew("$menu/sessionferry.desktop", "[Desktop Entry]\nType=Application\nName=SessionFerry\nComment=Sync Claude Code between your computers\nExec=perl \"$x\" window\nIcon=$WORK/icon.png\nTerminal=false\nCategories=Utility;\n");
+    chmod 0755, "$menu/sessionferry.desktop";
+    if (-d $desk) { copy("$menu/sessionferry.desktop", "$desk/sessionferry.desktop"); chmod 0755, "$desk/sessionferry.desktop" }
+    return -d $desk ? "$desk/sessionferry.desktop" : "$menu/sessionferry.desktop";
+}
+
 # ---------------------------------------------------------------- main
 my %run = (scan => sub { show_inventory(inventory()) }, export => \&run_export, plan => \&run_plan, finish => \&run_finish,
     'sync-setup' => \&run_sync_setup, sync => \&run_sync, push => \&run_push, pull => \&run_pull,
+    app => \&run_app, window => \&run_window, check => \&run_check,
     version => sub { say_("sessionferry $VERSION") });
 if (my $r = $run{$cmd}) { eval { $r->(); 1 } or stop($@) }
-else { say_("Usage: sessionferry.pl scan | export | plan | finish | push | pull | sync-setup | sync   (see README.md)"); exit($cmd eq 'help' ? 0 : 2) }
+else { say_("Usage: sessionferry.pl scan | export | plan | finish | app | push | pull | sync-setup | sync   (see README.md)"); exit($cmd eq 'help' ? 0 : 2) }
+
+__DATA__
+@@ page
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SessionFerry</title>
+<style nonce="NONCE">
+:root { color-scheme: light dark; --bg: #f4f4f1; --card: #fff; --ink: #1b1b19; --soft: #5f5f5a; --line: #0002; --main: #0f6e56; --on: #fff; --bad: #a32d2d; --good: #0f6e56 }
+@media (prefers-color-scheme: dark) { :root { --bg: #1c1c1a; --card: #272725; --ink: #f0f0ec; --soft: #b0b0a8; --line: #fff3; --main: #5dcaa5; --on: #04342c; --bad: #f09595; --good: #5dcaa5 } }
+* { box-sizing: border-box } [hidden] { display: none !important }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; padding: 16px }
+main { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 24px }
+h1 { font-size: 20px; margin: 0 0 2px } p { margin: 0 0 12px } .soft { color: var(--soft); font-size: 14px } .bad { color: var(--bad) }
+button { font: inherit; width: 100%; min-height: 52px; margin: 0 0 10px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer }
+button.main { background: var(--main); color: var(--on); border-color: transparent; font-weight: 600 } button:focus-visible, input:focus-visible { outline: 3px solid var(--main); outline-offset: 2px }
+label { display: block; font-size: 14px; margin: 0 0 12px } input { font: inherit; width: 100%; padding: 10px 12px; margin-top: 4px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink) }
+#bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: 0 0 12px } #bar i { display: block; width: 35%; height: 100%; background: var(--main); animation: go 1.6s ease-in-out infinite alternate } @keyframes go { to { transform: translateX(186%) } }
+@media (prefers-reduced-motion: reduce) { #bar i { animation: none; width: 100% } }
+ul { list-style: none; margin: 0 0 12px; padding: 0; font-size: 14px; color: var(--soft); overflow-wrap: anywhere; max-height: 220px; overflow-y: auto } li { padding: 2px 0 } #title { font-weight: 600 } .good { color: var(--good) }
+</style></head>
+<body><main>
+<h1>SessionFerry</h1><p class="soft" id="where"></p>
+<section id="busy" hidden><p id="stage"></p><div id="bar"><i></i></div><p class="soft" id="time"></p>
+<div id="quit" hidden><p id="how"></p><button id="close" class="main">Close Claude for me</button><button id="cancel">Cancel</button></div></section>
+<section id="result" hidden><p id="title" aria-live="polite"></p><ul id="lines"></ul></section>
+<form id="pass" hidden><p id="ask"></p><label>Passphrase<input type="password" id="p1" autocomplete="off"></label><label id="again">Type it again<input type="password" id="p2" autocomplete="off"></label><p class="bad" id="wrong" aria-live="polite"></p><button hidden></button></form>
+<section id="setup" hidden><p>Your chats, project folders and Claude's notes go to a <b>private</b> repository in your own GitHub account. Files like <b>.env</b> are included. Everything is encrypted on this computer first.</p><button class="main" id="set">Set up with GitHub</button></section>
+<section id="act" hidden><p class="soft" id="news"></p><button id="send">Send from this computer</button><button id="get">Get the latest here</button></section>
+<section id="retry" hidden><button class="main" id="again2">Try again</button></section>
+</main>
+<script nonce="NONCE">
+const $ = id => document.getElementById(id), show = (id, on) => { $(id).hidden = !on };
+let token = location.hash.slice(1); if (token) { sessionStorage.t = token; history.replaceState(null, '', '/') } else token = sessionStorage.t || '';
+let info = {}, was = '', gone = 0;
+const api = async (path, body) => { const r = await fetch('/api/' + path, { method: 'POST', headers: { 'X-Token': token }, body: JSON.stringify(body || {}) }); if (!r.ok) throw new Error(r.status); return r.json() };
+const when = t => { const d = new Date(t), today = new Date().toDateString() === d.toDateString(); return (today ? 'today at ' : d.toLocaleDateString() + ' at ') + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) };
+const clock = s => s < 60 ? s + (s === 1 ? ' second' : ' seconds') : Math.floor(s / 60) + ' min ' + s % 60 + ' s';
+const list = lines => { $('lines').replaceChildren(...lines.map(t => { const li = document.createElement('li'); li.textContent = t.replace(/^(?:Sent|Received)( code)?: */, (m, code) => code ? 'Code: ' : 'Chats and notes: '); if (/^\s*!/.test(t)) li.className = 'bad'; return li })) };
+function draw(s) {
+  if (s.info) info = s.info;
+  $('where').textContent = 'This computer: ' + s.name;
+  const j = s.job, busy = j && j.running, waiting = busy && j.waiting;
+  show('busy', busy); show('bar', !waiting); show('time', busy && !waiting); show('quit', waiting);
+  if (busy) {
+    $('stage').textContent = waiting ? 'Claude needs to close first' : j.stage || { send: 'Starting…', get: 'Starting…', setup: 'Talking to GitHub…', check: 'Checking…' }[j.do];
+    $('time').textContent = clock(j.secs) + (j.do === 'send' || j.do === 'get' ? '. The first time can take several minutes.' : '');
+    $('how').textContent = s.os === 'macos' ? 'Let Claude finish what it is working on first. Or quit it yourself with Cmd+Q.' : s.os === 'windows' ? 'Right-click the Claude icon near the clock and choose Quit. Closing its window is not enough. This continues by itself.' : 'Quit the Claude app completely. This continues by itself.';
+    show('close', s.os === 'macos');
+  }
+  const done = j && !busy, failed = done && j.code !== 0, bad = failed && !j.cancelled;
+  show('result', done && (bad || j.do === 'send' || j.do === 'get') && !j.cancelled);
+  if (done) { $('title').textContent = bad ? 'That didn\'t work' : j.do === 'send' ? 'Sent. You can switch computers now.' : 'You\'re up to date. Claude is opening.'; $('title').className = bad ? 'bad' : 'good'; list(bad ? [j.error] : j.lines.length ? j.lines : ['Nothing had changed.']) }
+  const st = info.state, idle = !busy;
+  show('retry', idle && !st); show('setup', idle && st === 'setup'); show('pass', idle && st === 'pass'); show('again', !!info.first); show('act', idle && (st === 'ready' || st === 'pass'));
+  $('ask').textContent = info.first ? 'Choose a passphrase of at least 12 characters. You type it once on each computer. It can\'t be recovered, so keep it in your password manager.' : 'Type the passphrase you chose on your other computer.';
+  const o = info.others || [], fresh = o.filter(x => x.fresh);
+  show('get', !info.first); $('get').className = fresh.length || st === 'pass' && !info.first ? 'main' : ''; $('send').className = $('get').className ? '' : 'main';
+  $('news').textContent = o.length ? o.map(x => x.name + ' last synced ' + when(x.at) + (x.fresh ? '' : ', and you have it')).join('. ') + '.' : st === 'ready' && info.sent ? 'Now get it on your other computer.' : '';
+}
+async function tick() {
+  try { const s = await api('state'); gone = 0; const now = JSON.stringify(s); if (now !== was) { was = now; draw(s) } }
+  catch (e) { if (++gone > 2) { for (const x of ['busy', 'pass', 'setup', 'act', 'retry']) show(x, false); show('result', true); $('title').className = ''; $('title').textContent = 'SessionFerry has closed'; list(['Open it again from its icon.']); was = '' } }
+  setTimeout(tick, 1000);
+}
+async function start(what) {
+  const body = { do: what }; $('wrong').textContent = '';
+  if (info.state === 'pass' && (what === 'send' || what === 'get')) {
+    const p = $('p1').value;
+    if (info.first && [...p].length < 12) return void ($('wrong').textContent = 'Use at least 12 characters.');
+    if (!p) { $('wrong').textContent = 'Type your passphrase first.'; return void $('p1').focus() }
+    if (info.first && p !== $('p2').value) return void ($('wrong').textContent = 'Those are different. Type it again.');
+    body.pass = p; $('p1').value = $('p2').value = '';
+  }
+  try { await api('start', body) } catch (e) {}
+}
+$('send').onclick = () => start('send'); $('get').onclick = () => start('get'); $('set').onclick = () => start('setup'); $('again2').onclick = () => start('check');
+$('pass').onsubmit = e => { e.preventDefault(); start(info.first ? 'send' : 'get') };
+$('close').onclick = () => api('close-claude').catch(() => {}); $('cancel').onclick = () => api('cancel').catch(() => {});
+tick();
+</script></body></html>
+@@ icon
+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
