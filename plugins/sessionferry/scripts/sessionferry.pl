@@ -8,6 +8,7 @@
 #   sessionferry.pl finish --plan FILE
 #   sessionferry.pl sync-setup --github | --repo URL | --folder SHARED [--map OTHER=HERE ...] [--project PATH ...]
 #   sessionferry.pl sync   [--send-only]
+#   sessionferry.pl push | pull      the same, setting up GitHub sync first if needed
 #
 # Unofficial. It relies on how Claude stores sessions today, which is not documented.
 use strict;
@@ -27,7 +28,7 @@ use IO::Uncompress::Gunzip qw(gunzip);
 use JSON::PP ();
 use POSIX qw(strftime);
 
-our $VERSION = '0.3.0';
+our $VERSION = '0.4.0';
 my $FORMAT    = 1;
 my $KEEP_DAYS = 3650;
 my $UUID      = qr/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/;
@@ -265,7 +266,7 @@ sub show_inventory {
 
 # ---------------------------------------------------------------- code (only with --with-code)
 # Left behind because the project's own tools recreate them, often differently on another system.
-my %REBUILT = map { $_ => 1 } qw(node_modules .venv __pycache__ .gradle .tox .mypy_cache .pytest_cache);
+my %REBUILT = map { $_ => 1 } qw(node_modules .venv .next __pycache__ .gradle .tox .mypy_cache .pytest_cache);
 
 sub code_roots {    # project folders to pack; one inside another is packed once
     my $inv = shift;
@@ -993,7 +994,7 @@ sub seal {
 }
 sub unseal {    # undef unless this is exactly what one of your computers wrote under this name
     my ($name, $file) = @_;
-    my $d = eval { read_shared($file) } // return undef;
+    my $d = ref $file ? $$file : eval { read_shared($file) } // return undef;
     return undef if length $d < 48;
     my $mac = substr $d, -32, 32, '';
     return undef unless same_bytes($mac, hmac_sha256("$name\0$d", $key{mac}));
@@ -1130,7 +1131,9 @@ sub sync_send {
         push @records, { (map { $_ => $r->{$_} } qw(account org file title cwd cli archived)), doc => $doc, choice => $st->{choice}{ $r->{file} } };
         $st->{known}{ $r->{file} } = 1;
     }
-    my $ix = { format => $FORMAT, tool => $VERSION, os => $OS, home => $NATIVE_HOME, app_dir => $inv->{app} ? chars($inv->{app}) : undef, name => $c->{name},
+    my ($code, $cn, $cb, @cp) = $c->{code} // 1 ? code_send($st, $inv, $me, \%used) : ();
+    push @problems, @cp;
+    my $ix = { format => $FORMAT, tool => $VERSION, os => $OS, home => $NATIVE_HOME, app_dir => $inv->{app} ? chars($inv->{app}) : undef, name => $c->{name}, sources => $code,
         maps => $c->{map}, files => \@files, records => \@records, projects => [map { { dir => $_->{dir}, cwd => $_->{cwd}, sessions => $_->{sessions} } } @{ $inv->{projects} }] };
     my $sum = sha256_hex(to_json($ix));
     if (($st->{index} // '') ne $sum || !-f "$me/index") {
@@ -1142,6 +1145,7 @@ sub sync_send {
     unlink "$me/b/$_" for grep { /\A[0-9a-f]{64}\z/ && !$used{$_} } list_dir("$me/b");
     repo_push($c->{id}) if $REPO;
     say_("Sent:      ", $sent ? plural($sent, 'changed file') . sprintf(' (%.1f MB)', $bytes / 1e6) : 'nothing new');
+    say_("Sent code: ", $cn ? plural($cn, 'changed file') . sprintf(' (%.1f MB)', $cb / 1e6) : 'nothing new') if $code;
     say_("  ! $_") for @problems;
 }
 
@@ -1178,7 +1182,9 @@ sub sync_receive {
     notice_choices($st, $recs);
     my $win = $OS eq 'windows';
     my %n;
-    my (@both, @problems, %nowhere);
+    my (@both, @problems, %nowhere, %cn, @kept);
+    my $code = $c->{code} // 1;
+    if ($code) { notice_code($st, $_) for code_units($inv) }
 
     for my $ix (@from) {
         my $dev = $ix->{id};
@@ -1298,6 +1304,15 @@ sub sync_receive {
             } or do { chomp(my $x = chars($@)); push @problems, $x };
         }
 
+        if ($code && $ix->{sources}) {
+            my $got = code_receive($c, $st, $ix, $conv);
+            $cn{$_} += $got->{n}{$_} for keys %{ $got->{n} };
+            push @both, @{ $got->{say} };
+            push @problems, @{ $got->{problems} };
+            push @kept, $got->{kept} if $got->{kept};
+            $nowhere{$_} = $ix->{name} for keys %{ $got->{nowhere} };
+        }
+
         next unless $app;
         for my $r (@{ $ix->{records} }) {
             next if ref $r->{doc} ne 'HASH' || ($r->{doc}{cliSessionId} // '') !~ /\A$UUID\z/;
@@ -1355,10 +1370,318 @@ sub sync_receive {
     my @got = (($n{new} ? plural($n{new}, 'new conversation') : ()), ($n{continued} ? "$n{continued} continued" : ()), ($n{both} ? "$n{both} kept as a second copy" : ()),
         ($n{notes} ? plural($n{notes}, 'notes file') : ()), ($n{updated} ? plural($n{updated}, 'app session') . ' updated' : ()));
     say_("Received:  ", @got ? join(', ', @got) : 'nothing new');
+    if ($code) {
+        my @c = (($cn{files} ? plural($cn{files}, 'file') : ()), ($cn{deleted} ? "$cn{deleted} deleted" : ()), ($cn{repos} ? "git history of $cn{repos}" : ()));
+        say_("Received code:  ", @c ? join(', ', @c) : 'nothing new');
+        say_("  ", plural($cn{clash}, 'file'), " differed on both computers. The latest edit was used.") if $cn{clash};
+        say_("  Replaced and deleted files are saved in ", shown($_)) for @kept;
+    }
     say_("  $_") for @both;
     say_("  SKIPPED $_ (from $nowhere{$_}): this computer has no folder for it yet. Set one with --map.") for sort keys %nowhere;
     my %once;
     say_("  ! $_") for grep { !$once{$_}++ } @problems;
+}
+
+# ---------------------------------------------------------------- sync: code
+# Every git repository, and every project folder without one, is a "unit". Files are stored in packs of
+# about 32 MB, so thousands of small files don't become thousands of uploads, and only new content is sent.
+# Each file remembers the versions it had before, which shows who started from whose version.
+my $PACK = 32 * 1024 * 1024;
+
+sub code_hash {    # [hash of the whole file, hashes of its parts]; read only when size or date changed
+    my ($st, $p) = @_;
+    my @s = stat $p or return;
+    my $c = $st->{codeseen}{$p};
+    return $c if $c && $c->{s} == $s[7] && $c->{m} == $s[9];
+    my $d = eval { slurp($p) } // return;
+    my @part = length $d <= $PACK ? () : map { sha256_hex(substr $d, $_ * $PACK, $PACK) } 0 .. int((length($d) - 1) / $PACK);
+    return $st->{codeseen}{$p} = { s => $s[7], m => $s[9], h => sha256_hex($d), @part ? (parts => \@part) : () };
+}
+
+sub git_state {    # what this repository has committed: branches, tags, stash and the current branch
+    my $dir = shift;
+    my %r = map { /^(\S+) (\S+)$/ ? ($1 => $2) : () } git_out($dir, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/tags', 'refs/stash');
+    my $head = eval { slurp("$dir/.git/HEAD") } // '';
+    return { refs => \%r, id => sha256_hex(to_json([$head, \%r])) };
+}
+
+sub code_units {    # everything to sync here: { root, dir, files => [relative paths], repo }
+    my $inv = shift;
+    my ($in) = code_roots($inv);
+    my $sep = $OS eq 'windows' ? '\\' : '/';
+    my @u;
+    for my $root (@$in) {
+        my $dir = phys(bytes($root));
+        my $s = survey_code($dir, $WORK, $CLAUDE, $VAULT);
+        my @repo = sort { length $b <=> length $a } map { length $_ > length $dir ? substr($_, length($dir) + 1) : '' } @{ $s->{repos} };
+        my %f;
+        for my $p (@{ $s->{files} }) {
+            next if $p =~ m{(?:^|/)\.git/(?:.*\.lock|gc\.(?:log|pid)|FETCH_HEAD)$} || $p =~ /\.sessionferry-tmp$/;
+            my $r = (grep { $_ eq '' || index($p, "$_/") == 0 } @repo)[0];
+            push @{ $f{ defined $r ? "r$r" : '-' } }, defined $r && $r ne '' ? substr($p, length($r) + 1) : $p;
+        }
+        for my $k (sort keys %f) {
+            my $r = $k =~ /^r(.+)/s ? $1 : '';
+            (my $native = chars($r)) =~ s{/}{$sep}g;
+            push @u, { root => $r eq '' ? $root : canon($root, $OS eq 'windows') . $sep . $native, dir => $r eq '' ? $dir : "$dir/$r", files => $f{$k}, repo => $k eq '-' ? 0 : 1 };
+        }
+    }
+    my @own;    # your own instructions, commands, agents and skills for Claude
+    for my $n (qw(CLAUDE.md agents commands skills)) {
+        my $p = "$CLAUDE/$n";
+        next if -l $p;
+        if (-f $p) { push @own, $n } elsif (-d _) { push @own, map { "$n/$_" } @{ survey_code($p)->{files} } }
+    }
+    push @u, { root => '@claude', dir => $CLAUDE, files => \@own, repo => 0 } if @own;
+    return @u;
+}
+
+sub notice_code {    # compare with the last sync, so edits and deletions made since then are known
+    my ($st, $u) = @_;
+    my $last = $st->{code}{ $u->{root} } ||= {};
+    my $was  = $st->{codewas}{ $u->{root} } ||= {};
+    my $gone = $st->{codegone}{ $u->{root} } ||= {};
+    my %now;
+    for my $p (grep { !m{^\.git/} } @{ $u->{files} }) {
+        my $c = code_hash($st, "$u->{dir}/$p") or next;
+        my $k = chars($p);
+        $now{$k} = $c->{h};
+        if (my $g = delete $gone->{$k}) { $was->{$k} = $g }
+        add_version($was, $k, $last->{$k}) if $last->{$k} && $last->{$k} ne $c->{h};
+        $was->{$k} = [grep { $_ ne $c->{h} } @{ $was->{$k} }] if $was->{$k};
+    }
+    for my $k (grep { !exists $now{$_} } keys %$last) { $gone->{$k} = [@{ delete $was->{$k} || [] }, $last->{$k}] }
+    $st->{code}{ $u->{root} } = \%now;
+    if ($u->{repo}) {
+        $u->{git} = git_state($u->{dir});
+        my $g = $st->{git}{ $u->{root} } ||= { id => $u->{git}{id}, was => [] };
+        if ($g->{id} ne $u->{git}{id}) { $g->{was} = [(grep { $_ ne $u->{git}{id} } @{ $g->{was} }, $g->{id})]; $g->{id} = $u->{git}{id} }
+        splice @{ $g->{was} }, 0, @{ $g->{was} } - 50 if @{ $g->{was} } > 50;
+    }
+}
+sub add_version { my ($w, $k, @h) = @_; my %new = map { $_ => 1 } @h; my @l = ((grep { !$new{$_} } @{ $w->{$k} || [] }), @h); splice @l, 0, @l - 20 if @l > 20; $w->{$k} = \@l }
+
+sub code_send {    # returns what the list says about code; marks the packs it needs as used
+    my ($st, $inv, $me, $used) = @_;
+    my $packs = $st->{packs} ||= {};
+    delete $packs->{$_} for grep { !-f "$me/b/$_" } keys %$packs;
+    my %in;
+    for my $b (keys %$packs) { next if $st->{repack}{$b}; $in{ $_->[0] } = $b for @{ $packs->{$b} } }
+    my ($buf, @buf, %live, @out, @problems) = ('');
+    my ($n, $bytes) = (0, 0);
+    my $flush = sub {
+        return if !@buf;
+        my $b = hmac_sha256_hex(sha256_hex($buf), $key{name});
+        spew("$me/b/$b", my $x = seal("file $b", $buf));
+        $packs->{$b} = [@buf];
+        $in{ $_->[0] } = $b for @buf;
+        $bytes += length $x;
+        ($buf, @buf) = ('');
+    };
+    for my $u (code_units($inv)) {
+        notice_code($st, $u);
+        my @files;
+        for my $p (@{ $u->{files} }) {
+            my $full = "$u->{dir}/$p";
+            my $c = code_hash($st, $full);
+            if (!$c) { push @problems, shown($full) . " couldn't be read, so it wasn't sent"; next }
+            my @part = @{ $c->{parts} || [$c->{h}] };
+            if (grep { !$in{$_} } @part) {
+                my $d = eval { slurp($full) } // next;
+                if (sha256_hex($d) ne $c->{h}) { push @problems, shown($full) . " is changing right now, so it wasn't sent"; next }
+                for my $i (0 .. $#part) {
+                    next if $in{ $part[$i] };
+                    my $x = substr $d, $i * $PACK, $PACK;
+                    $flush->() if @buf && length($buf) + length($x) > $PACK;
+                    $buf .= $x;
+                    push @buf, [$part[$i], length $x];
+                    $in{ $part[$i] } = 'soon';
+                }
+                $n++;
+            }
+            $live{$_} = 1 for @part;
+            push @files, [chars($p), $c->{h}, $c->{m}, -x $full ? 1 : 0, $c->{parts} ? $c->{parts} : ()];
+        }
+        my %e = (root => $u->{root}, repo => $u->{repo}, files => \@files, gone => $st->{codegone}{ $u->{root} },
+            was => { map { @{ $st->{codewas}{ $u->{root} }{$_} } ? ($_ => $st->{codewas}{ $u->{root} }{$_}) : () } keys %{ $st->{codewas}{ $u->{root} } } });
+        if ($u->{repo}) {
+            @e{qw(refs git gitwas)} = ($u->{git}{refs}, $u->{git}{id}, $st->{git}{ $u->{root} }{was});
+            $e{crlf} = 1 if ((git_out($u->{dir}, 'config', 'core.autocrlf'))[0] // '') eq 'true';
+        }
+        push @out, \%e;
+    }
+    $flush->();
+    $st->{repack} = {};
+    for my $b (keys %$packs) {
+        my ($all, $need) = (0, 0);
+        for (@{ $packs->{$b} }) { $all += $_->[1]; $need += $_->[1] if $live{ $_->[0] } && $in{ $_->[0] } eq $b }
+        if (!grep { $live{ $_->[0] } && $in{ $_->[0] } eq $b } @{ $packs->{$b} }) { delete $packs->{$b}; next }
+        $used->{$b} = 1;
+        $st->{repack}{$b} = 1 if $all > 4e6 && $need < $all / 2;    # mostly outdated: written afresh next time
+    }
+    delete $st->{codeseen}{$_} for grep { !-e } keys %{ $st->{codeseen} };
+    return ({ units => \@out, packs => { %$packs } }, $n, $bytes, @problems);
+}
+
+sub safe_code_path { my $p = shift; return $p !~ m{\A/|//|/\z|[\\\0-\x1f]|\A\z} && !($OS eq 'windows' && $p =~ /[:*?"<>|]/) && !grep { /\A\.{1,2}\z/ } split m{/}, $p }
+
+sub code_receive {
+    my ($c, $st, $ix, $conv) = @_;
+    my $code = $ix->{sources} or return;
+    my (%n, @say, @problems, %nowhere);
+    my %pack;
+    for my $b (keys %{ $code->{packs} }) { $pack{ $_->[0] } //= $b for @{ $code->{packs}{$b} } }
+    my $me = device_dir($c->{id});
+    make_path("$me/b");
+    my (%data, @open);    # the packs in use; opening one takes about a second
+    my $piece = sub {    # one stored part; packs are kept, so this computer needn't upload them again
+        my $h = shift;
+        my $b = $pack{$h} // die "a file is still arriving. Sync again in a minute.\n";
+        die "unexpected pack name\n" unless $b =~ /\A[0-9a-f]{64}\z/;
+        if (!defined $data{$b}) {
+            my $sealed = eval { slurp("$me/b/$b") } // eval { read_shared(device_dir($ix->{id}) . "/b/$b") } // die "a file is still arriving. Sync again in a minute.\n";
+            $data{$b} = unseal("file $b", \$sealed) // die "a file is damaged or still arriving. Sync again in a minute.\n";
+            push @open, $b;
+            delete $data{ shift @open } if @open > 4;
+            if (!-f "$me/b/$b") { spew("$me/b/$b", $sealed); $st->{packs}{$b} = $code->{packs}{$b} }
+        }
+        my $at = 0;
+        for (@{ $code->{packs}{$b} }) { return substr $data{$b}, $at, $_->[1] if $_->[0] eq $h; $at += $_->[1] }
+        die "a file is damaged\n";
+    };
+    my %linked;
+    my $write = sub {
+        my ($dir, $e) = @_;
+        my $p = "$dir/" . bytes($e->[0]);
+        for (my $d = dirname($p); length $d > length $dir; $d = dirname($d)) { die shown($p) . " is behind a link, so it was left alone\n" if $linked{$d} //= -l $d ? 1 : 0 }
+        die shown($p) . " is a link or folder here, so it was left alone\n" if -l $p || -d $p;
+        my $x = join '', map { $piece->($_) } @{ $e->[4] || [$e->[1]] };
+        die shown($p) . " arrived damaged\n" if sha256_hex($x) ne $e->[1];
+        make_path(dirname($p));
+        chmod 0644, $p if -e $p && !-w _;
+        spew($p, $x);
+        chmod($e->[3] ? 0755 : 0644, $p);
+        utime $e->[2], $e->[2], $p;
+        my @s = stat $p;
+        $st->{codeseen}{$p} = { s => $s[7], m => $s[9], h => $e->[1], $e->[4] ? (parts => $e->[4]) : () };
+    };
+    my $stamp = strftime('%Y%m%d-%H%M%S', localtime);
+    my $keep = sub {    # nothing is thrown away: what gets replaced or deleted goes here
+        my ($dir, $p, $data) = @_;
+        my $to = "$WORK/sync-kept/$stamp/" . basename($dir) . "/$p";
+        make_path(dirname($to));
+        if (defined $data) { spew($to, $data) } else { copy("$dir/$p", $to) or die "$to: $!\n" }
+        $n{kept}++;
+    };
+
+    my $umask = umask 022;    # code keeps ordinary permissions
+    for my $u (sort { length $a->{root} <=> length $b->{root} } @{ $code->{units} }) {
+        my $sum = sha256_hex(to_json($u));
+        my $mark = "code $u->{root}";
+        next if ($st->{seen}{ $ix->{id} }{$mark} // '') eq $sum;
+        my $root = $u->{root} eq '@claude' ? '@claude' : $conv->($u->{root});
+        if (!defined $root) { $nowhere{ $u->{root} } = 1; next }
+        my $dir = $root eq '@claude' ? $CLAUDE : phys(bytes($root));
+        my $win = $OS eq 'windows';
+        if ($root ne '@claude' && (under($NATIVE_HOME, $root, $win) || under($dir, $CLAUDE, $win) || under($dir, $WORK, $win))) { push @problems, "$root can't hold code, so it was left alone"; next }
+        my $bad = 0;
+        my $try = sub { my ($do) = @_; return 1 if eval { $do->(); 1 }; chomp(my $x = chars($@)); push @problems, $x; $bad = 1; return 0 };
+        my (@git, @work);
+        for my $e (@{ $u->{files} }) {
+            if (!safe_code_path($e->[0]) || $root eq '@claude' && $e->[0] !~ m{\A(?:CLAUDE\.md\z|(?:agents|commands|skills)/)}) { push @problems, "$e->[0] can't be stored on this computer"; next }
+            if ($e->[0] =~ m{\A\.git/}) { push @git, $e } else { push @work, $e }
+        }
+        my %pos = map { my $e = $_; ($e->[0] => $pack{ ($e->[4] || [$e->[1]])->[0] } // '') } @git, @work;
+        @$_ = sort { $pos{ $a->[0] } cmp $pos{ $b->[0] } } @$_ for \@git, \@work;
+
+        # What was committed: take theirs, keep ours, or, if both moved on, keep ours and add theirs beside it.
+        if (@git) {
+            my $new = !-e "$dir/.git";
+            if (!$new && !-d "$dir/.git") { push @problems, "$root is a linked git worktree here, so it was left alone"; next }
+            my $mine = $new ? undef : git_state($dir);
+            my $lg = $st->{git}{$root};
+            my @was = $lg ? (@{ $lg->{was} }, $lg->{id}) : ();
+            my $act = $new ? 'take' : $mine->{id} eq $u->{git} ? 'same' : (grep { $_ eq $mine->{id} } @{ $u->{gitwas} || [] }) ? 'take' : (grep { $_ eq $u->{git} } @was) ? 'ours' : 'compare';
+            if ($act eq 'take' || $act eq 'compare') {
+                for my $e (grep { $_->[0] =~ m{\A\.git/objects/} } @git) { next if -e "$dir/$e->[0]"; $try->(sub { $write->($dir, $e) }) or last }
+                next if $bad;
+            }
+            if ($act eq 'compare') {
+                my $ahead = sub { my ($x, $y) = @_; return !grep { my $o = $y->{$_}; !defined $o || $x->{$_} ne $o && (/^refs\/stash/ || system("git -C '" . ($dir =~ s/'/'\\''/gr) . "' merge-base --is-ancestor $x->{$_} $o >/dev/null 2>&1") != 0) } keys %$x };
+                my %theirs = map { m{\Arefs/[\w./+\@-]+\z} && $u->{refs}{$_} =~ /\A[0-9a-f]{40,64}\z/ ? ($_ => $u->{refs}{$_}) : () } keys %{ $u->{refs} };
+                $act = $ahead->($mine->{refs}, \%theirs) ? 'take' : $ahead->(\%theirs, $mine->{refs}) ? 'ours' : 'both';
+                if ($act eq 'both') {
+                    (my $pc = $ix->{name}) =~ s/[^A-Za-z0-9_-]+/-/g;
+                    for (grep { m{\Arefs/heads/} && ($mine->{refs}{$_} // '') ne $theirs{$_} } keys %theirs) { my ($b) = m{\Arefs/heads/(.+)}; git_out($dir, 'update-ref', "refs/remotes/$pc/$b", $theirs{$_}) }
+                    push @say, "$root has different commits on both computers. Yours stay; the other ones are there as $pc/<branch>, ready to merge. Uncommitted edits from $ix->{name} were not brought in";
+                    $st->{seen}{ $ix->{id} }{$mark} = $sum;
+                    next;
+                }
+            }
+            if ($act eq 'take') {
+                for my $e (grep { $_->[0] !~ m{\A\.git/objects/} && ($new || $_->[0] ne '.git/config') } @git) { $try->(sub { $write->($dir, $e) }) or last }
+                next if $bad;
+                make_path("$dir/.git/objects", "$dir/.git/refs");
+                my %there = map { bytes($_->[0]) => 1 } @git;
+                File::Find::find({ no_chdir => 1, wanted => sub { my $r = substr $_, length($dir) + 1; unlink $_ if -f && !$there{$r} } }, "$dir/.git/refs");
+                my $now = git_state($dir)->{id};
+                $st->{git}{$root} = { id => $now, was => [grep { $_ ne $now } @{ $u->{gitwas} || [] }, @was, $mine ? $mine->{id} : ()] };
+                $n{repos}++;
+            }
+            if ($u->{crlf} && !$win && !git_out($dir, 'config', '--local', 'core.autocrlf')) { if (open my $h, '>>:raw', "$dir/.git/config") { print {$h} "\n[core]\n\tautocrlf = true\n"; close $h } }
+        }
+
+        my $last = $st->{code}{$root} ||= {};
+        my $was  = $st->{codewas}{$root} ||= {};
+        my $gone = $st->{codegone}{$root} ||= {};
+        for my $e (@work) {
+            my ($k, $h, $time) = @$e;
+            my $p = "$dir/" . bytes($k);
+            my @theirs = @{ $u->{was}{$k} || [] };
+            $try->(sub {
+                if (!-e $p && !-l $p) {
+                    return if $gone->{$k} && grep { $_ eq $h } @{ $gone->{$k} };    # deleted here since
+                    $write->($dir, $e);
+                }
+                else {
+                    my $mine = -f $p ? code_hash($st, $p) : undef;
+                    die shown($p) . " is a link or folder here, so it was left alone\n" unless $mine;
+                    if ($mine->{h} eq $h) { $last->{$k} = $h; return }
+                    return if grep { $_ eq $h } @{ $was->{$k} || [] };
+                    my $newer = grep { $_ eq $mine->{h} } @theirs;
+                    if (!$newer) {    # changed on both, or never synced before: the latest edit wins
+                        if ($time <= $mine->{m}) {
+                            $keep->($dir, bytes($k), join '', map { $piece->($_) } @{ $e->[4] || [$h] });
+                            add_version($was, $k, $h);
+                            $last->{$k} = $mine->{h};
+                            $n{clash}++;
+                            return;
+                        }
+                        $n{clash}++;
+                    }
+                    $keep->($dir, bytes($k));
+                    push @theirs, $mine->{h};
+                    $write->($dir, $e);
+                }
+                add_version($was, $k, grep { $_ ne $h } @theirs);
+                delete $gone->{$k};
+                $last->{$k} = $h;
+                $n{files}++;
+            });
+        }
+        for my $k (sort keys %{ $u->{gone} || {} }) {
+            next if !safe_code_path($k) || $k =~ m{\A\.git(?:/|\z)}i || $root eq '@claude' && $k !~ m{\A(?:CLAUDE\.md\z|(?:agents|commands|skills)/)};
+            my $p = "$dir/" . bytes($k);
+            next if -l $p || !-f $p;
+            my $mine = code_hash($st, $p) or next;
+            next unless grep { $_ eq $mine->{h} } @{ $u->{gone}{$k} };    # edited here since: it stays
+            $try->(sub { $keep->($dir, bytes($k)); unlink $p or die shown($p) . ": $!\n"; delete $last->{$k}; $gone->{$k} = $u->{gone}{$k}; $n{deleted}++ });
+        }
+        $st->{seen}{ $ix->{id} }{$mark} = $sum unless $bad;
+        $n{places}++;
+    }
+    umask $umask;
+    return { n => \%n, say => \@say, problems => \@problems, nowhere => \%nowhere, kept => $n{kept} ? "$WORK/sync-kept/$stamp" : undef };
 }
 
 # ---------------------------------------------------------------- sync: commands
@@ -1411,12 +1734,13 @@ sub run_sync_setup {
     if ($repo) { ($REPO, $GH) = ($repo, $gh); remove_tree($GIT, $SHARED) if $moved; repo_fetch() }    # find sign-in problems now, not later
     spew($CONF, pretty({ folder => $folder, repo => $repo, gh => $gh, id => $c->{id} // random_hex(8), name => $c->{name} // $name, map => [map { $m{$_} } sort keys %m],
         project => @{ $opt{project} } ? [map { chars($_) } @{ $opt{project} }] : $c->{project} || [], account => $opt{account} // $c->{account},
-        retention => $opt{retention} && ($c->{retention} // 1) ? 1 : 0, no_app => $opt{'no-app'} || $c->{no_app} ? 1 : 0,
+        code => $opt{code} && ($c->{code} // 1) ? 1 : 0, retention => $opt{retention} && ($c->{retention} // 1) ? 1 : 0, no_app => $opt{'no-app'} || $c->{no_app} ? 1 : 0,
         claude_dir => $opt{'claude-dir'} ? chars($CLAUDE) : $c->{claude_dir}, app_dir => $opt{'app-dir'} ? chars(phys($opt{'app-dir'})) : $c->{app_dir} }));
     unlink $KEYFILE, $STATE if $moved;
     my $go = write_launcher('sync-sessions', 'sync --wait');
     say_("Sync is set up on this computer.");
     say_($repo ? "  Private repository:  $repo" : "  Shared folder:  $folder");
+    say_("  Syncs:  your chats", $opt{code} && ($c->{code} // 1) ? ", your project folders with everything in them (.env files too), and Claude's notes" : " and Claude's notes, not your code");
     say_("  Only projects:  $_") for map { chars($_) } @{ $opt{project} };
     say_("\nTo sync, on each computer:");
     say_("  1. Quit the Claude app completely.");
@@ -1425,9 +1749,23 @@ sub run_sync_setup {
     say_("\nThe first time, it asks for a passphrase. Type it in that window, never in a Claude chat.") unless -f $KEYFILE;
 }
 
+sub run_push { run_easy('send-only') }
+sub run_pull { run_easy('wait') }
+sub run_easy {    # one command: set up what is missing, then sync
+    if (!-f $CONF) {
+        $opt{github} = 1 unless grep { defined $opt{$_} } qw(repo folder);
+        run_sync_setup();
+        say_('');
+    }
+    $opt{ $_[0] } = 1;
+    run_sync();
+    system('open', '-a', 'Claude') if $_[0] eq 'wait' && $OS eq 'macos' && $^O eq 'darwin' && !$opt{'ignore-running'};
+}
+
 sub run_sync {
     my $c = load_sync();
     umask 077;    # conversations are private
+    write_launcher('sync-sessions', 'sync --wait') if slurp($0) ne (eval { slurp("$WORK/sessionferry.pl") } // '');    # after a plugin update
     open my $lock, '>', "$WORK/sync.lock" or stop("Couldn't write to ", chars($WORK), ": $!");
     flock $lock, LOCK_EX | LOCK_NB or stop("A sync is already running.");
     open_vault($c);
@@ -1466,7 +1804,7 @@ sub run_sync {
 
 # ---------------------------------------------------------------- main
 my %run = (scan => sub { show_inventory(inventory()) }, export => \&run_export, plan => \&run_plan, finish => \&run_finish,
-    'sync-setup' => \&run_sync_setup, sync => \&run_sync,
+    'sync-setup' => \&run_sync_setup, sync => \&run_sync, push => \&run_push, pull => \&run_pull,
     version => sub { say_("sessionferry $VERSION") });
 if (my $r = $run{$cmd}) { eval { $r->(); 1 } or stop($@) }
-else { say_("Usage: sessionferry.pl scan | export | plan | finish | sync-setup | sync   (see README.md)"); exit($cmd eq 'help' ? 0 : 2) }
+else { say_("Usage: sessionferry.pl scan | export | plan | finish | push | pull | sync-setup | sync   (see README.md)"); exit($cmd eq 'help' ? 0 : 2) }

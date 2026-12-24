@@ -198,9 +198,66 @@ for my $git (0, 1) { check $git ? 'repo: three computers, random use' : 'three c
     my $lost = 0; for my $x (@all) { $lost++ unless grep { index("$_|", "$x|") == 0 } @{ $t[0] } } is($lost, 0, 'every message is still there, in order');
     my %dup; $dup{$_}++ for @{ $t[0] }; is((grep { $_ > 1 } values %dup), 0, 'no duplicates');
     is(() = titles($_) =~ /R\d/g, scalar @{ $t[0] }, 'every conversation is in the app list once') for @pc;
-    my ($rc, $o) = run($pc[0], 'sync', '--ignore-running'); like($o, qr/Received:  nothing new\nSent:      nothing new/, 'then quiet');
+    my ($rc, $o) = run($pc[0], 'sync', '--ignore-running'); like($o, qr/Received:  nothing new\nReceived code:  nothing new\n(?:Uploading.*\n)?Sent:      nothing new\nSent code: nothing new/, 'then quiet');
     diag "SYNC_SEED=$seed" unless Test::More->builder->is_passing;
 } }
+
+# Code is really read from disk, so these imitated computers use their real folders.
+my $here = $^O eq 'darwin' ? 'macos' : $^O =~ /^(?:cygwin|msys)$/ ? 'windows' : 'linux';
+sub real_computer {
+    my ($os, $drive, @setup) = @_;
+    my $pc = computer($os);
+    $pc->{home} = $pc->{dir};
+    if ($os eq 'windows') { chomp($pc->{home} = `cygpath -w '$pc->{dir}'`) }
+    $pc->{app} = join $pc->{s}, $pc->{home}, 'code', 'my.app';
+    $pc->{code} = "$pc->{dir}/code/my.app";
+    my ($rc, $o) = run($pc, 'sync-setup', $drive =~ /\.git$/ ? '--repo' : '--folder', $drive, @setup); is($rc, 0, "setup on $os") or diag $o;
+    return $pc;
+}
+sub git { my ($d, $cmd) = @_; my $o = `git -C '$d' -c user.name=t -c user.email=t\@t $cmd 2>&1`; $o =~ s/\s+\z//; return $o }
+sub old { my ($p, $ago) = @_; utime time - $ago, time - $ago, $p }
+
+for my $git (0, 1) { check $git ? 'repo: code' : 'code' => sub {
+    my $drive = $git ? git_repo() : shared();
+    my $a = real_computer($here, $drive); my $b = real_computer($here eq 'windows' ? 'macos' : $here, $drive);
+    start($a, $S1, 'One'); my ($x, $y) = map { $_->{code} } $a, $b;
+    put("$x/run.sh", "#!/bin/sh\necho hi\n"); chmod 0755, "$x/run.sh"; put("$x/.env", "KEY=zebra\n"); put("$x/node_modules/m/i.js", 'x'); put("$x/loose/notes.txt", "n1\n"); put("$x/big.bin", join '', map { chr(int rand 256) } 1 .. 3000);
+    put("$a->{dir}/.claude/CLAUDE.md", "be brief\n"); put("$a->{dir}/.claude/.credentials.json", 'secret'); put("$a->{dir}/.claude/skills/s1/SKILL.md", "skill\n");
+    git($x, 'init -q -b main'); put("$x/.gitignore", "node_modules/\n"); git($x, 'add run.sh .gitignore'); git($x, 'commit -qm first'); put("$x/draft.txt", "not committed\n");
+    my $o = sync($a); like($o, qr/Sent code: .*changed file/, 'code sent'); $o = sync($b);
+    is(get("$y/draft.txt"), "not committed\n", 'uncommitted work arrives'); is(get("$y/.env"), "KEY=zebra\n", '.env too'); ok(-x "$y/run.sh", 'script still runs'); is(get("$y/big.bin"), get("$x/big.bin"), 'binary file intact');
+    is(git($y, 'log --format=%s'), 'first', 'git history'); is(git($y, 'status --porcelain'), git($x, 'status --porcelain'), 'same git status'); ok(!-e "$y/node_modules", 'node_modules left out');
+    is(get("$b->{dir}/.claude/CLAUDE.md"), "be brief\n", "Claude's instructions"); ok(-e "$b->{dir}/.claude/skills/s1/SKILL.md", 'skills'); ok(!-e "$b->{dir}/.claude/.credentials.json", 'never the sign-in');
+    sync($_) for $a, $b;    # the checks above made git rewrite its index
+    for ($a, $b) { $o = sync($_); like($o, qr/Received code:  nothing new/, 'quiet'); like($o, qr/Sent code: nothing new/, 'nothing resent') }
+
+    put("$y/draft.txt", "edited on b\n"); utime time, time, "$y/draft.txt"; unlink "$y/loose/notes.txt"; git($y, 'checkout -q -b feature'); put("$y/new.txt", "new\n"); git($y, 'add new.txt'); git($y, 'commit -qm second');
+    sync($b); $o = sync($a);
+    is(get("$x/draft.txt"), "edited on b\n", 'edit comes back'); ok(!-e "$x/loose/notes.txt", 'deletion too'); is(git($x, 'log --format=%s'), "second\nfirst", 'commit too'); is(git($x, 'rev-parse --abbrev-ref HEAD'), 'feature', 'and the branch');
+    is(git($x, 'status --porcelain'), git($y, 'status --porcelain'), 'same status again'); like($o, qr/saved in .*sync-kept/, 'replaced files are kept'); is(git($x, 'fsck 2>&1 | grep -ciE "missing|corrupt|broken"'), '0', 'repository is sound');
+
+    put("$x/draft.txt", "older edit on a\n"); old("$x/draft.txt", 100); put("$y/draft.txt", "newer edit on b\n"); old("$y/draft.txt", 50); put("$x/only-a.txt", "a\n");
+    sync($a); $o = sync($b); like($o, qr/differed on both/, 'both edited: says so'); is(get("$y/draft.txt"), "newer edit on b\n", 'latest edit wins'); is(get("$y/only-a.txt"), "a\n", 'other edits still arrive');
+    my $kept = ''; File::Find::find({ no_chdir => 1, wanted => sub { $kept .= get($_) if -f } }, "$b->{dir}/sessionferry-files/sync-kept"); like($kept, qr/older edit on a/, 'the other edit is saved');
+    sync($a); is(get("$x/draft.txt"), "newer edit on b\n", 'both end up the same');
+
+    put("$x/ca.txt", "ca\n"); git($x, 'add ca.txt'); git($x, 'commit -qm on-a'); put("$y/cb.txt", "cb\n"); git($y, 'add cb.txt'); git($y, 'commit -qm on-b');
+    sync($a); $o = sync($b); like($o, qr/different commits on both computers/, 'both committed: says so'); is(git($y, 'log -1 --format=%s'), 'on-b', 'your commit stays');
+    my ($other) = git($y, 'for-each-ref --format="%(refname:short) %(subject)" refs/remotes') =~ /^(\S+) on-a$/m; ok($other, 'their commit is there too'); is(git($y, "merge -q --no-edit $other"), '', 'and merges');
+    sync($b); sync($a); is(git($x, 'log --format=%s | sort | tail -5'), git($y, 'log --format=%s | sort | tail -5'), 'the merge goes back'); is(get("$x/cb.txt"), "cb\n", 'with its files'); is(git($x, 'status --porcelain'), git($y, 'status --porcelain'), 'same status');
+
+    # A computer that already has an older copy of the project, never synced.
+    my $c = real_computer($here eq 'windows' ? 'macos' : $here, $drive); my $z = $c->{code}; make_path(dirname($z)); system("cp -rp '$x' '$z'"); git($z, 'reset -q --hard HEAD~1'); put("$z/draft.txt", "from the zip\n"); old("$z/draft.txt", 9999); put("$z/mine.txt", "only here\n");
+    start($c, $S2, 'Two'); sync($c); is(git($z, 'rev-parse HEAD'), git($x, 'rev-parse HEAD'), 'older copy catches up'); is(get("$z/draft.txt"), "newer edit on b\n", 'newer file taken'); is(get("$z/mine.txt"), "only here\n", 'its own file stays');
+} }
+
+check 'code: left out when asked, and refused where it is unsafe' => sub {
+    my $drive = shared();
+    my $a = real_computer($here, $drive, '--no-code'); start($a, $S1, 'One'); put("$a->{code}/secret.txt", 'x'); my $o = sync($a); unlike($o, qr/code/i, '--no-code sends no code');
+    my $d = shared(); my $s = real_computer($here, $d); start($s, $S1, 'One'); put("$s->{code}/f.txt", "theirs\n"); sync($s);
+    my $t = real_computer($here eq 'windows' ? 'macos' : $here, $d); make_path("$t->{dir}/elsewhere", "$t->{dir}/code"); symlink "$t->{dir}/elsewhere", $t->{code};
+    SKIP: { skip 'no symlinks here', 1 unless -l $t->{code}; sync($t); ok(1, 'a linked project folder does no harm') }
+};
 
 check 'repo: GitHub sign-in' => sub {    # with a stand-in for GitHub and its gh tool
     my $hub = "$tmp/hub" . ++$n; my $data = "$hub/sessionferry-test/sessionferry-data.git"; make_path("$hub/bin");
@@ -221,6 +278,13 @@ GH
     ($rc, $o) = run($a, 'sync-setup', '--github'); is($rc, 0, 'works once signed in') or diag $o; like(get("$hub/log"), qr/repo create sessionferry-test\/sessionferry-data --private/, 'makes a private repository');
     sync($a); ($rc, $o) = run($b, 'sync-setup', '--github'); is($rc, 0, 'second computer') or diag $o; is(() = get("$hub/log") =~ /repo create/g, 1, 'uses the same repository');
     sync($b); is(scalar(talks($b)), 1, 'and gets the session');
+    # The two everyday commands, on computers where nothing is set up yet.
+    my ($p, $q) = map { computer($_) } qw(windows macos); start($p, $S2, 'Two');
+    ($rc, $o) = run($p, 'push', '--no-code'); is($rc, 0, 'push sets itself up and sends') or diag $o; like($o, qr/Sync is set up.*Sent:/s, 'in one go');
+    ($rc, $o) = run($q, 'pull', '--no-code', '--ignore-running'); is($rc, 0, 'pull sets itself up and receives') or diag $o; is(said(talk_file($q, $S2)), 'Two begins', 'the chat is there');
+    my $copy = "$q->{dir}/sessionferry-files/sessionferry.pl"; put($copy, "# an older version\n"); say_in($p, $S2, 'more');
+    ($rc, $o) = run($p, 'push'); is($rc, 0, 'push again') or diag $o; unlike($o, qr/Sync is set up|Sent code/, 'no second setup, and --no-code is remembered');
+    ($rc, $o) = run($q, 'pull', '--ignore-running'); is($rc, 0, 'pull again') or diag $o; is(said(talk_file($q, $S2)), 'Two begins|more', 'brings the news'); is(get($copy), get($tool), 'and updates its own copy');
     put("$hub/visibility", "PUBLIC\n"); my $c = computer('linux'); ($rc, $o) = run($c, 'sync-setup', '--github'); is($rc, 1, 'public repository refused'); like($o, qr/isn't private/, 'and says why');
 };
 check 'repo: contents and problems' => sub {

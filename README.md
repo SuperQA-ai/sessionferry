@@ -46,28 +46,50 @@ When you continue an old session on a different system, tell Claude, for example
 
 ## Keep two computers in sync
 
-Moving is for a new laptop. If you keep using both computers, sync them through a private GitHub repository in your own account. There's no extra app to install and no server of ours.
+One command sends everything, one command brings it all back: your chats, your project folders exactly as you left them, and Claude's notes. It goes through a private GitHub repository in your own account, encrypted. There's no drive app to install and no server of ours.
 
-**Set it up once on each computer:** sign in to GitHub with [`gh auth login`](https://cli.github.com), then run `/sessionferry:sync`. The first computer makes a private repository called `sessionferry-data`; the others find it. You also get a `sync-sessions` file in the `sessionferry-files` folder in your home folder.
+**On the computer you're leaving**, in Claude Code:
 
-**Then, whenever you switch computers:**
+```
+/sessionferry:sync
+```
 
-1. Quit the Claude app and double-click `sync-sessions`. The first time, it asks for a passphrase: choose one on the first computer, type the same one on the others.
-2. Do the same on the other computer, then open Claude. Your sessions are in the sidebar, up to date.
+**On the other computer**, in a terminal, with the Claude app closed. The first time:
+
+```bash
+gh auth login
+gh repo clone SuperQA-ai/sessionferry ~/sessionferry
+perl ~/sessionferry/plugins/sessionferry/scripts/sessionferry.pl pull
+```
+
+After that:
+
+```bash
+perl ~/sessionferry-files/sessionferry.pl pull
+```
+
+Or double-click `sync-sessions` in the `sessionferry-files` folder in your home folder. Open Claude, and carry on where you stopped.
+
+The first sync asks for a passphrase: choose one on the first computer, type the same one on the others. `pull` needs the Claude app closed, because the app keeps its session list in memory. It also sends what's new on that computer, so running it on both is always enough.
+
+**What comes along**
+
+- Full chats, their place in the app's sidebar, titles, archived state, and memory notes
+- Every file in your project folders: uncommitted work, Git history and branches, **and files like `.env`**
+- Your own `CLAUDE.md`, commands, agents and skills in `~/.claude`
+
+Not `node_modules`, `.venv` and other folders your tools recreate (run `npm install` or similar once), symbolic links, or your Claude sign-in and settings. To leave your code out, run `sync-setup --github --no-code` first.
+
+**When both computers changed something**
+
+- **The same chat:** both versions are kept, and the second one is named after the computer it came from.
+- **The same file:** the latest edit is used. The other one is saved in `sessionferry-files/sync-kept`, like every file that sync replaces or deletes.
+- **Different commits in the same repository:** yours stay, and the others are there as `<computer>/<branch>`, ready to merge.
+- **Deleting a chat** on one computer doesn't delete it on the others, and it doesn't come back. Deleting a file does carry over.
+
+**Projects outside your home folder** need to be told where they go: `sync-setup --map 'D:\work=/Users/me/work'`.
 
 **Other places to sync through:** any private Git repository (`--repo ADDRESS`), or a folder that OneDrive, Dropbox, Google Drive or iCloud Drive keeps on all your computers (`--folder PATH`). With a folder, let the drive finish before you sync the next computer.
-
-If you'd rather not quit Claude on the computer you're leaving, `/sessionferry:sync` sends from inside Claude. Receiving always needs the app closed, because the app keeps its session list in memory.
-
-What to expect:
-
-- **A session continued on one computer** continues on the other.
-- **A session continued on both** is kept twice, and the second one is named after the computer it came from. No messages are dropped or mixed.
-- **Titles and archiving** follow the latest change.
-- **Deleting** a session on one computer doesn't delete it on the others, and it doesn't come back.
-- **Memory notes** follow the newer version. If both sides changed, yours stays and the other is saved in `sessionferry-files/sync-kept`.
-- **Code isn't synced.** Use git for that. Pinned sessions, sidebar groups, settings and your personal `CLAUDE.md` aren't either.
-- **Projects outside your home folder** need to be told where they go: `--map 'D:\work=/Users/me/work'`.
 
 **Encryption:** files are encrypted with AES-256 (by `openssl`) and signed with HMAC-SHA256 before they leave your computer, with keys made from your passphrase (PBKDF2, 600,000 rounds). File names give nothing away either. GitHub or your cloud provider can still see how many files there are, their sizes and when they change. Repositories that anyone can read are refused. The passphrase itself isn't stored, but the key made from it is, in your home folder. If you lose the passphrase, start again with a new repository or folder; your sessions are still on your computers. This hasn't had an independent security review.
 
@@ -109,8 +131,8 @@ The script works on its own:
 perl plugins/sessionferry/scripts/sessionferry.pl scan
 perl plugins/sessionferry/scripts/sessionferry.pl export --project /path/to/project
 perl plugins/sessionferry/scripts/sessionferry.pl plan --bundle FILE --map 'C:\work\app=/Users/me/app'
-perl plugins/sessionferry/scripts/sessionferry.pl sync-setup --github
-perl plugins/sessionferry/scripts/sessionferry.pl sync
+perl plugins/sessionferry/scripts/sessionferry.pl push
+perl plugins/sessionferry/scripts/sessionferry.pl pull
 ```
 
 Other options: `--account ACCOUNT/ORG` (put sessions under a different account, experimental), `--no-app` (command-line sessions only), `--app-dir` and `--claude-dir` (unusual install locations).

@@ -1,6 +1,6 @@
 {
   "name": "sessionferry",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Move Claude Code sessions to another computer, or sync them between your computers, with their full history: Windows, macOS or Linux",
   "author": { "name": "SuperQA" },
   "license": "MIT",
