@@ -17,7 +17,7 @@ On both computers, in Claude Code:
 /plugin install sessionferry@sessionferry
 ```
 
-There's nothing else to install. It uses Perl and `tar` (and `openssl` for sync), which come with macOS, most Linux systems and [Git for Windows](https://git-scm.com/downloads/win).
+There's nothing else to install. It uses Perl and `tar` (and `git` and `openssl` for sync), which come with macOS, most Linux systems and [Git for Windows](https://git-scm.com/downloads/win). On a new Mac, Git may first ask to install Apple's command line tools.
 
 ## Move your sessions
 
@@ -46,15 +46,16 @@ When you continue an old session on a different system, tell Claude, for example
 
 ## Keep two computers in sync
 
-Moving is for a new laptop. If you keep using both computers, sync them through a folder on your own cloud drive (OneDrive, Dropbox, Google Drive or iCloud Drive).
+Moving is for a new laptop. If you keep using both computers, sync them through a private GitHub repository in your own account. There's no extra app to install and no server of ours.
 
-**Set it up once on each computer:** run `/sessionferry:sync` and name the folder. It makes a `sync-sessions` file in the `sessionferry-files` folder in your home folder.
+**Set it up once on each computer:** sign in to GitHub with [`gh auth login`](https://cli.github.com), then run `/sessionferry:sync`. The first computer makes a private repository called `sessionferry-data`; the others find it. You also get a `sync-sessions` file in the `sessionferry-files` folder in your home folder.
 
 **Then, whenever you switch computers:**
 
 1. Quit the Claude app and double-click `sync-sessions`. The first time, it asks for a passphrase: choose one on the first computer, type the same one on the others.
-2. Let the cloud drive finish.
-3. Do the same on the other computer, then open Claude. Your sessions are in the sidebar, up to date.
+2. Do the same on the other computer, then open Claude. Your sessions are in the sidebar, up to date.
+
+**Other places to sync through:** any private Git repository (`--repo ADDRESS`), or a folder that OneDrive, Dropbox, Google Drive or iCloud Drive keeps on all your computers (`--folder PATH`). With a folder, let the drive finish before you sync the next computer.
 
 If you'd rather not quit Claude on the computer you're leaving, `/sessionferry:sync` sends from inside Claude. Receiving always needs the app closed, because the app keeps its session list in memory.
 
@@ -68,7 +69,7 @@ What to expect:
 - **Code isn't synced.** Use git for that. Pinned sessions, sidebar groups, settings and your personal `CLAUDE.md` aren't either.
 - **Projects outside your home folder** need to be told where they go: `--map 'D:\work=/Users/me/work'`.
 
-**Encryption:** files are encrypted with AES-256 (by `openssl`) and signed with HMAC-SHA256 before they reach the shared folder, with keys made from your passphrase (PBKDF2, 600,000 rounds). File names give nothing away either. Your cloud provider can still see how many files there are, their sizes and when they change. The passphrase itself isn't stored, but the key made from it is, in your home folder. If you lose the passphrase, make a new sync folder; your sessions are still on your computers. This hasn't had an independent security review.
+**Encryption:** files are encrypted with AES-256 (by `openssl`) and signed with HMAC-SHA256 before they leave your computer, with keys made from your passphrase (PBKDF2, 600,000 rounds). File names give nothing away either. GitHub or your cloud provider can still see how many files there are, their sizes and when they change. Repositories that anyone can read are refused. The passphrase itself isn't stored, but the key made from it is, in your home folder. If you lose the passphrase, start again with a new repository or folder; your sessions are still on your computers. This hasn't had an independent security review.
 
 ## What moves
 
@@ -98,7 +99,7 @@ What to expect:
 
 ## Privacy
 
-Everything runs on your computer. The plugin has no server and sends nothing anywhere: sync only writes encrypted files to the folder you choose, and your cloud drive uploads them. The export bundle **isn't encrypted** and holds your full conversations, and your code if you packed it, including any passwords or keys in them. Move it by USB drive or AirDrop, delete it afterwards, and never import a bundle from someone else.
+Everything runs on your computer. The plugin has no server and sends nothing anywhere: sync only puts encrypted files in the repository or folder you choose. GitHub keeps only the latest version on each branch, though it may hold on to replaced versions for a while. The export bundle **isn't encrypted** and holds your full conversations, and your code if you packed it, including any passwords or keys in them. Move it by USB drive or AirDrop, delete it afterwards, and never import a bundle from someone else.
 
 ## Without the plugin
 
@@ -108,7 +109,7 @@ The script works on its own:
 perl plugins/sessionferry/scripts/sessionferry.pl scan
 perl plugins/sessionferry/scripts/sessionferry.pl export --project /path/to/project
 perl plugins/sessionferry/scripts/sessionferry.pl plan --bundle FILE --map 'C:\work\app=/Users/me/app'
-perl plugins/sessionferry/scripts/sessionferry.pl sync-setup --folder ~/Dropbox
+perl plugins/sessionferry/scripts/sessionferry.pl sync-setup --github
 perl plugins/sessionferry/scripts/sessionferry.pl sync
 ```
 

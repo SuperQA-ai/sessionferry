@@ -18,6 +18,7 @@ sub put { my ($p, $d, $how) = @_; make_path(dirname($p)); open my $f, ($how // '
 sub get { my $p = shift; open my $f, '<:raw', $p or return undef; local $/; <$f> }
 sub js  { JSON::PP->new->utf8->canonical->encode(shift) }
 sub uuid { my $h = sha256_hex('msg' . ++$n); join '-', unpack 'A8 A4 A4 A4 A12', $h }
+sub git_repo { my $d = "$tmp/repo" . ++$n . '.git'; system('git', 'init', '-q', '--bare', $d) == 0 or die; $d }
 sub shared { my $d = "$tmp/drive" . ++$n; make_path($d); $d }
 sub computer {
     my ($os, $drive, @setup) = @_;
@@ -25,7 +26,7 @@ sub computer {
     make_path("$d/$APP{$os}/claude-code-sessions/$ACC/$ORG");
     my $pc = { os => $os, home => $HOME{$os}, dir => $d, pr => "$d/.claude/projects", store => "$d/$APP{$os}/claude-code-sessions/$ACC/$ORG", s => $os eq 'windows' ? '\\' : '/' };
     $pc->{app} = join $pc->{s}, $pc->{home}, 'code', 'my.app';
-    if ($drive) { my ($rc, $o) = run($pc, 'sync-setup', '--folder', $drive, @setup); is($rc, 0, "setup on $os") or diag $o }
+    if ($drive) { my ($rc, $o) = run($pc, 'sync-setup', $drive =~ /\.git$/ ? '--repo' : '--folder', $drive, @setup); is($rc, 0, "setup on $os") or diag $o }
     return $pc;
 }
 sub run {
@@ -57,8 +58,8 @@ sub talks { my $pc = shift; my @r = sort map { said($_) } glob("$pc->{pr}/*/*.js
 sub record { my ($pc, $id) = @_; my $d = get("$pc->{store}/local_$id.json"); return $d ? decode_json($d) : undef }
 sub titles { my $pc = shift; my @r; for (glob("'$pc->{store}'/local_*.json")) { push @r, decode_json(get($_))->{title} } return join '|', sort @r }
 
-for my $pair ([qw(windows macos)], [qw(macos windows)], [qw(windows linux)], [qw(linux macos)], [qw(macos macos)]) { my ($x, $y) = @$pair; check "back and forth, $x and $y" => sub {
-    my $drive = shared();
+for my $pair ([qw(windows macos)], [qw(macos windows)], [qw(windows linux)], [qw(linux macos)], [qw(macos macos)], [qw(windows macos repo)]) { my ($x, $y, $git) = @$pair; check $git ? 'repo: back and forth' : "back and forth, $x and $y" => sub {
+    my $drive = $git ? git_repo() : shared();
     my ($a, $b) = map { computer($_, $drive) } $x, $y;
     start($a, $S1, 'Plan'); put("$a->{pr}/" . enc($a->{app}) . "/$S1/subagents/agent-1.jsonl", js({ type => 'user', uuid => uuid(), cwd => $a->{app}, sessionId => $S1, message => { content => 'sub' } }) . "\n");
     sync($a); my $o = sync($b);
@@ -79,8 +80,8 @@ for my $pair ([qw(windows macos)], [qw(macos windows)], [qw(windows linux)], [qw
     is(scalar(talks($_)), 1, 'one conversation') for $a, $b;
 } }
 
-check 'continued on both' => sub {
-    my $drive = shared();
+for my $git (0, 1) { check $git ? 'repo: continued on both' : 'continued on both' => sub {
+    my $drive = $git ? git_repo() : shared();
     my ($a, $b) = map { computer($_, $drive) } qw(windows macos);
     start($a, $S1, 'Plan'); sync($a); sync($b);
     say_in($a, $S1, 'a1'); say_in($b, $S1, 'b1'); sync($a);
@@ -94,7 +95,7 @@ check 'continued on both' => sub {
     say_in($a, $S1, 'a2'); sync($a); sync($b); is(said($copy), 'Plan begins|a1|a2', 'the copy keeps following');
     say_in($b, $cid, 'a3 from b'); sync($b); sync($a); is(said(talk_file($a, $S1)), 'Plan begins|a1|a2|a3 from b', 'and can be continued back');
     sync($_) for $a, $b; is(scalar(talks($_)), 2, 'still two') for $a, $b;
-};
+} }
 
 check 'titles, archiving, deleting' => sub {
     my $drive = shared();
@@ -180,9 +181,9 @@ check 'very long lines' => sub {
     like(substr(said(talk_file($a, $S1)), -7), qr/\|after$/, 'goes both ways'); cmp_ok(time - $t0, '<', 60, 'without getting slow');
 };
 
-check 'three computers, random use' => sub {
+for my $git (0, 1) { check $git ? 'repo: three computers, random use' : 'three computers, random use' => sub {
     my $seed = $ENV{SYNC_SEED} // time; srand $seed; note "SYNC_SEED=$seed";
-    my $drive = shared();
+    my $drive = $git ? git_repo() : shared();
     my @pc = map { computer($_, $drive) } qw(windows macos linux);
     my @all; my $k = 0;
     start($pc[0], $S1, 'R1'); start($pc[1], $S2, 'R2');
@@ -199,5 +200,49 @@ check 'three computers, random use' => sub {
     is(() = titles($_) =~ /R\d/g, scalar @{ $t[0] }, 'every conversation is in the app list once') for @pc;
     my ($rc, $o) = run($pc[0], 'sync', '--ignore-running'); like($o, qr/Received:  nothing new\nSent:      nothing new/, 'then quiet');
     diag "SYNC_SEED=$seed" unless Test::More->builder->is_passing;
+} }
+
+check 'repo: GitHub sign-in' => sub {    # with a stand-in for GitHub and its gh tool
+    my $hub = "$tmp/hub" . ++$n; my $data = "$hub/sessionferry-test/sessionferry-data.git"; make_path("$hub/bin");
+    put("$hub/bin/gh", <<"GH"); chmod 0755, "$hub/bin/gh";
+#!/bin/sh
+echo "\$*" >> '$hub/log'
+case "\$*" in
+  "api user"*) [ -e '$hub/signed-in' ] && echo sessionferry-test ;;
+  "repo view"*) [ -d '$data' ] && cat '$hub/visibility' ;;
+  "repo create"*) git init -q --bare '$data' ;;
+esac
+GH
+    chomp(my $base = $^O =~ /^(?:cygwin|msys)$/ ? `cygpath -m '$hub'` : $hub);
+    local @ENV{qw(PATH GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0)} = ("$hub/bin:$ENV{PATH}", 1, "url.$base/.insteadOf", 'https://github.com/');
+    my ($a, $b) = map { computer($_) } qw(windows macos); start($a, $S1, 'One');
+    my ($rc, $o) = run($a, 'sync-setup', '--github'); is($rc, 1, 'not signed in stops'); like($o, qr/gh auth login/, 'and says how');
+    put("$hub/signed-in", ''); put("$hub/visibility", "PRIVATE\n");
+    ($rc, $o) = run($a, 'sync-setup', '--github'); is($rc, 0, 'works once signed in') or diag $o; like(get("$hub/log"), qr/repo create sessionferry-test\/sessionferry-data --private/, 'makes a private repository');
+    sync($a); ($rc, $o) = run($b, 'sync-setup', '--github'); is($rc, 0, 'second computer') or diag $o; is(() = get("$hub/log") =~ /repo create/g, 1, 'uses the same repository');
+    sync($b); is(scalar(talks($b)), 1, 'and gets the session');
+    put("$hub/visibility", "PUBLIC\n"); my $c = computer('linux'); ($rc, $o) = run($c, 'sync-setup', '--github'); is($rc, 1, 'public repository refused'); like($o, qr/isn't private/, 'and says why');
 };
+check 'repo: contents and problems' => sub {
+    my $repo = git_repo();
+    my $git = sub { my $o = `git --git-dir='$repo' @_ 2>&1`; $o };
+    my $a = computer('windows', $repo); start($a, $S1, 'Zebra secret'); sync($a);
+    is($git->('for-each-ref --format="%(refname:short)"') =~ tr/\n//, 2, 'one branch for the key, one for this computer');
+    my $all = join '', map { $git->("log -p --binary --format=full $_") . $git->("ls-tree -r $_") } split /\n/, $git->('for-each-ref --format="%(refname)"');
+    unlike($all, qr/zebra|my.app|ann\b|\Q$S1\E|correct horse|\@(?!localhost)\w+\.\w/i, 'no text, names, folders, ids or email addresses');
+    my ($branch) = $git->('for-each-ref --format="%(refname:short)"') =~ /(device-\w+)/;
+    for (1 .. 3) { say_in($a, $S1, "more $_"); sync($a) }
+    is($git->("rev-list --count $branch"), "1\n", 'only the latest version is kept');
+    my $tip = $git->("rev-parse $branch"); sync($a); is($git->("rev-parse $branch"), $tip, 'no upload without a change');
+
+    my $b = computer('macos', $repo);
+    { local $ENV{SESSIONFERRY_PASSPHRASE} = 'wrong wrong wrong'; my ($rc, $o) = run($b, 'sync', '--ignore-running'); is($rc, 1, 'wrong passphrase refused'); like($o, qr/Wrong passphrase/, 'says so') }
+    sync($b); is(said(talk_file($b, $S1)), 'Zebra secret begins|more 1|more 2|more 3', 'arrives');
+    rename $repo, "$repo-away"; say_in($b, $S1, 'offline'); my ($rc, $o) = run($b, 'sync', '--ignore-running'); is($rc, 1, 'no connection stops'); like($o, qr/Couldn't reach/, 'and says so');
+    rename "$repo-away", $repo; sync($b); sync($a); like(said(talk_file($a, $S1)), qr/offline$/, 'and nothing was lost');
+
+    my $again = git_repo(); ($rc, $o) = run($a, 'sync-setup', '--repo', $again); is($rc, 0, 'can move to another repository') or diag $o; sync($a); sync(my $c = computer('linux', $again)); is(scalar(talks($c)), 1, 'which then has everything');
+    for ('https://ann:token@github.com/x/y.git', '--upload-pack=x', 'ext::sh -c x') { ($rc, $o) = run($c, 'sync-setup', "--repo=$_"); is($rc, 1, "refused: $_") }
+};
+
 done_testing;

@@ -6,7 +6,7 @@
 #   sessionferry.pl export [--out FILE] [--project PATH ...] [--with-code]
 #   sessionferry.pl plan   --bundle FILE [--map OLD=NEW ...] [--no-code] [--account ACCOUNT/ORG]
 #   sessionferry.pl finish --plan FILE
-#   sessionferry.pl sync-setup --folder SHARED [--map OTHER=HERE ...] [--project PATH ...]
+#   sessionferry.pl sync-setup --github | --repo URL | --folder SHARED [--map OTHER=HERE ...] [--project PATH ...]
 #   sessionferry.pl sync   [--send-only]
 #
 # Unofficial. It relies on how Claude stores sessions today, which is not documented.
@@ -27,7 +27,7 @@ use IO::Uncompress::Gunzip qw(gunzip);
 use JSON::PP ();
 use POSIX qw(strftime);
 
-our $VERSION = '0.2.0';
+our $VERSION = '0.3.0';
 my $FORMAT    = 1;
 my $KEEP_DAYS = 3650;
 my $UUID      = qr/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/;
@@ -53,7 +53,7 @@ my %opt = (map => [], project => [], retention => 1, code => 1);
 my $cmd = shift @ARGV // 'help';
 GetOptionsFromArray(\@ARGV, \%opt,
     'out=s', 'bundle=s', 'plan=s', 'account=s', 'claude-dir=s', 'app-dir=s',
-    'map=s@', 'project=s@', 'retention!', 'no-app', 'with-code', 'code!', 'ignore-running', 'folder=s', 'send-only', 'wait') or exit 2;
+    'map=s@', 'project=s@', 'retention!', 'no-app', 'with-code', 'code!', 'ignore-running', 'folder=s', 'repo=s', 'github', 'send-only', 'wait') or exit 2;
 
 my $CLAUDE = phys($opt{'claude-dir'} || $ENV{CLAUDE_CONFIG_DIR} || "$HOME/.claude");
 
@@ -760,14 +760,133 @@ sub run_finish {
     say_("Once everything looks right, delete the bundle: ", shown($b));
 }
 
+my ($CONF, $STATE, $KEYFILE) = map { "$WORK/$_" } qw(sync.json sync-state.json sync.key);
+my $ROUNDS = 600_000;
+my (%key, $VAULT, $TMP);
+
+# ---------------------------------------------------------------- sync: through a private git repository
+# The same files as in a shared folder (below), one branch per computer. Each branch is a single
+# commit that is replaced every time, so the repository doesn't grow with every sync.
+my ($GIT, $SHARED) = ("$WORK/sync-git", "$WORK/sync-data");
+my ($REPO, $GH, %REMOTE);
+
+sub git_data {    # runs inside our own bare repository; dies with git's own explanation
+    my ($in, @a) = @_;
+    spew("$GIT/stdin.tmp", $in // '');
+    my @who = $GH ? ('-c', 'credential.helper=', '-c', "credential.helper=!'$GH' auth git-credential") : ();
+    local %ENV = (%ENV, GIT_DIR => '.', GIT_TERMINAL_PROMPT => 0, GIT_SSH_COMMAND => $ENV{GIT_SSH_COMMAND} // 'ssh -oBatchMode=yes',
+        (map { ("GIT_${_}_NAME" => 'SessionFerry', "GIT_${_}_EMAIL" => 'sessionferry@localhost', "GIT_${_}_DATE" => '2000-01-01T00:00:00Z') } qw(AUTHOR COMMITTER)));
+    delete @ENV{qw(GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_NAMESPACE)};
+    my $pid = open(my $p, '-|') // die "fork: $!\n";
+    if (!$pid) {
+        chdir $GIT or POSIX::_exit(3);
+        open STDIN, '<', 'stdin.tmp' or POSIX::_exit(3);
+        open STDERR, '>', 'stderr.tmp' or POSIX::_exit(3);
+        { no warnings; exec 'git', '-c', 'gc.autoDetach=false', '-c', 'gc.pruneExpire=now', @who, @a }
+        POSIX::_exit(4);
+    }
+    binmode $p;
+    local $/;
+    my $out = <$p> // '';
+    return $out if close $p;
+    my @why = grep { /\S/ } split /\n/, eval { chars(slurp("$GIT/stderr.tmp")) } // '';
+    die((grep({ /^(?:fatal|error|remote: error| ! )/ } @why))[0] // $why[-1] // 'git failed', "\n");
+}
+
+sub is_public {    # can somebody without a sign-in read it?
+    my $url = shift;
+    $url =~ s{^(?:ssh://)?\w[\w.-]*@([\w.-]+)(?::\d+/|[:/])}{https://$1/};    # what an SSH address looks like to a visitor
+    return 0 unless $url =~ m{^https://};
+    my $empty = "$WORK/sync-nobody";
+    make_path($empty);
+    local %ENV = (%ENV, HOME => $empty, USERPROFILE => $empty, GIT_CONFIG_GLOBAL => '/dev/null', GIT_TERMINAL_PROMPT => 0, GCM_INTERACTIVE => 'never', GIT_ASKPASS => '');
+    delete @ENV{qw(SSH_ASKPASS GIT_DIR GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS)};
+    my $pid = fork // die "fork: $!\n";
+    if (!$pid) { open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null'; chdir $empty; { no warnings; exec 'git', '-c', 'credential.helper=', 'ls-remote', $url } POSIX::_exit(4) }
+    waitpid $pid, 0;
+    my $yes = $? == 0;
+    remove_tree($empty);
+    return $yes;
+}
+
+sub cant_reach { my $why = shift; chomp $why; stop("Couldn't reach $REPO\n  $why\nCheck your internet connection, and that this computer is signed in to GitHub (gh auth login).") }
+
+sub repo_fetch {
+    if (!-f "$GIT/HEAD") { make_path($GIT); eval { git_data(undef, 'init', '-q', '--bare', '.'); 1 } or stop("git: $@") }
+    stop("$REPO can be read by anyone. Make it private on GitHub first. Nothing was sent.") if is_public($REPO);
+    eval { git_data(undef, 'fetch', '-q', '--prune', '--no-tags', $REPO, '+refs/heads/*:refs/remotes/origin/*'); 1 } or cant_reach($@);
+    %REMOTE = ();
+    for my $id (map { m{^refs/remotes/origin/device-([0-9a-f]{16})$} ? $1 : () } split /\n/, git_data(undef, 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin/')) {
+        for (split /\n/, git_data(undef, 'ls-tree', '-r', "refs/remotes/origin/device-$id")) { $REMOTE{$id}{$2} = $1 if m{^100644 blob ([0-9a-f]{40,64})\t(index|b/[0-9a-f]{64})$} }
+    }
+    make_path($SHARED);
+    my $v = eval { git_data(undef, 'cat-file', 'blob', 'refs/remotes/origin/sessionferry:vault.json') };
+    spew("$SHARED/vault.json", $v) if defined $v;
+    return defined $v;
+}
+
+sub repo_commit {    # name => file, all relative to $SHARED; returns (commit, tree)
+    my %f = @_;
+    my @n = sort keys %f;
+    my @h = split /\n/, git_data(join('', map { "../sync-data/$f{$_}\n" } @n), 'hash-object', '-w', '--no-filters', '--stdin-paths');
+    die "git stored fewer files than expected\n" unless @h == @n;
+    my (@top, @b);
+    for my $i (0 .. $#n) { if ($n[$i] =~ m{^b/(.+)}) { push @b, "100644 blob $h[$i]\t$1\n" } else { push @top, "100644 blob $h[$i]\t$n[$i]\n" } }
+    if (@b) { chomp(my $t = git_data(join('', @b), 'mktree')); push @top, "040000 tree $t\tb\n" }
+    chomp(my $tree = git_data(join('', @top), 'mktree'));
+    chomp(my $commit = git_data("SessionFerry data\n", 'commit-tree', $tree));
+    return ($commit, $tree);
+}
+
+sub repo_publish_key {    # never replaces what another computer put there
+    my ($commit) = repo_commit('vault.json' => 'vault.json', 'README.md' => 'README.txt');
+    return if eval { git_data(undef, 'push', '-q', $REPO, "$commit:refs/heads/sessionferry"); 1 };
+    my $why = $@;
+    unlink $KEYFILE, "$SHARED/vault.json";
+    stop("Another computer set this up at the same moment. Run this again and type the same passphrase.") if $why =~ /rejected|fetch first|non-fast-forward|cannot lock ref/;
+    cant_reach($why);
+}
+
+sub repo_push {
+    my $id = shift;
+    my $me = "devices/$id";
+    my ($commit, $tree) = repo_commit(index => "$me/index", map { ("b/$_" => "$me/b/$_") } list_dir("$SHARED/$me/b"));
+    my $there = eval { git_data(undef, 'rev-parse', '-q', '--verify', "refs/remotes/origin/device-$id^{tree}") } // '';
+    return if $there eq "$tree\n";
+    say_("Uploading...");
+    eval { git_data(undef, 'push', '-q', '--force', $REPO, "$commit:refs/heads/device-$id"); 1 } or cant_reach($@);
+    git_data(undef, 'update-ref', "refs/remotes/origin/device-$id", $commit);
+    eval { git_data(undef, 'gc', '--auto', '--quiet') };
+}
+
+sub github_repo {    # the user's own private repository for this, made on first use
+    my ($gh) = map { chomp; $_ } `command -v gh 2>/dev/null`;
+    stop("GitHub's tool (gh) isn't installed. Either install it from https://cli.github.com and run  gh auth login,\nor make an empty PRIVATE repository at https://github.com/new and use --repo with its address.") unless $gh;
+    chomp(my $me = `gh api user --jq .login 2>/dev/null` // '');
+    stop("This computer isn't signed in to GitHub. Run  gh auth login  in a terminal, then try again.") unless $me =~ /\A[A-Za-z0-9_-]+\z/;
+    my $name = "$me/sessionferry-data";
+    chomp(my $seen = `gh repo view $name --json visibility --jq .visibility 2>/dev/null` // '');
+    if ($seen eq '') {
+        system('gh', 'repo', 'create', $name, '--private', '--description', 'My Claude Code sessions, encrypted by SessionFerry') == 0 or stop("Couldn't create $name on GitHub.");
+    }
+    elsif ($seen ne 'PRIVATE') { stop("https://github.com/$name isn't private. Make it private on GitHub first.") }
+    return ("https://github.com/$name.git", $gh);
+}
+
+# Everything that reads another computer's files goes through these two.
+sub device_ids { return $REPO ? sort keys %REMOTE : grep { -f "$VAULT/devices/$_/index" } list_dir("$VAULT/devices") }
+sub read_shared {
+    my $f = shift;
+    return slurp($f) unless $REPO;
+    my ($id, $n) = $f =~ m{/devices/([0-9a-f]{16})/(.+)\z} or die "unexpected name\n";
+    return git_data(undef, 'cat-file', 'blob', $REMOTE{$id}{$n} // die "not there yet\n");
+}
+
 # ---------------------------------------------------------------- sync: the shared folder
 # FOLDER/sessionferry-sync/vault.json            how the key is made from the passphrase (nothing secret)
 # FOLDER/sessionferry-sync/devices/<id>/index    one computer's list of sessions, encrypted
 # FOLDER/sessionferry-sync/devices/<id>/b/<name> its files, encrypted
 # Every computer writes only below its own id, so a cloud drive never sees two writers of one file.
-my ($CONF, $STATE, $KEYFILE) = map { "$WORK/$_" } qw(sync.json sync-state.json sync.key);
-my $ROUNDS = 600_000;
-my (%key, $VAULT, $TMP);
 END { my $rc = $?; remove_tree($TMP) if $TMP; $? = $rc }
 
 sub random_hex { my $n = shift; open my $f, '<:raw', '/dev/urandom' or die "/dev/urandom: $!\n"; read($f, my $b, $n) == $n or die "/dev/urandom: short read\n"; return unpack 'H*', $b }
@@ -801,14 +920,22 @@ sub ask_hidden {
 
 sub open_vault {    # the passphrase is only ever typed into a terminal, never into a Claude chat
     my $c = shift;
-    $VAULT = phys(bytes($c->{folder})) . '/sessionferry-sync';
-    stop("The shared folder isn't there: $c->{folder}\nIs the cloud drive running and signed in?") unless -d dirname($VAULT);
+    my $where = $c->{repo} // $c->{folder};
+    my $wait = $REPO ? '' : ' Wait for the cloud drive to finish, then try again.';
+    if ($REPO) {
+        $VAULT = $SHARED;
+        if (!repo_fetch() && -f "$VAULT/vault.json") { if (-f $KEYFILE) { repo_publish_key() } else { unlink "$VAULT/vault.json" } }
+    }
+    else {
+        $VAULT = phys(bytes($c->{folder})) . '/sessionferry-sync';
+        stop("The shared folder isn't there: $c->{folder}\nIs the cloud drive running and signed in?") unless -d dirname($VAULT);
+    }
     my $v = -f "$VAULT/vault.json" ? eval { from_json(slurp("$VAULT/vault.json")) } : undef;
-    stop("$c->{folder} has a damaged sessionferry-sync/vault.json. Wait for the cloud drive to finish, then try again.")
+    stop("$where has a damaged vault.json.$wait")
         if -f "$VAULT/vault.json" && !(ref $v eq 'HASH' && ($v->{salt} // '') =~ /\A[0-9a-f]{32}\z/ && ($v->{check} // '') =~ /\A[0-9a-f]{64}\z/ && ($v->{rounds} // '') =~ /\A\d{1,8}\z/);
     stop("This sync folder was made by a newer version. Update the plugin first.") if $v && $v->{format} > $FORMAT;
     if (my $k = -f $KEYFILE ? eval { from_json(slurp($KEYFILE)) } : undef) {
-        stop("The sync data that was in $c->{folder} is gone. If the cloud drive is still downloading, wait and try again.\nTo start over, delete ", shown($KEYFILE), " first.") unless $v;
+        stop("The sync data that was in $where is gone.$wait\nTo start over, delete ", shown($KEYFILE), " first.") unless $v;
         use_master(pack 'H*', $k->{master});
         return if same_bytes(pack('H*', $v->{check}), $key{check});
         stop("The sync folder was set up again with another passphrase. Delete ", shown($KEYFILE), " and run this again to type the new one.");
@@ -826,8 +953,9 @@ sub open_vault {    # the passphrase is only ever typed into a terminal, never i
         }
         stop("Wrong passphrase. Nothing was synced.");
     }
-    say_("This is the first computer to use this folder.");
-    say_("If you already set up another one, close this window and wait until the cloud drive has finished.\n");
+    say_("This is the first computer to sync here.");
+    say_("If you already set up another one, close this window and wait until the cloud drive has finished.") unless $REPO;
+    say_('');
     say_("Choose a passphrase of at least 12 characters. You'll type it once on each computer.");
     say_("It can't be recovered, so keep it in your password manager. Nothing appears while you type.");
     my $p;
@@ -843,6 +971,7 @@ sub open_vault {    # the passphrase is only ever typed into a terminal, never i
     spew("$VAULT/README.txt", "Encrypted Claude Code sessions, synced by SessionFerry. Don't edit or move these files.\n");
     spew("$VAULT/vault.json", pretty({ format => $FORMAT, salt => $salt, rounds => $ROUNDS, check => unpack 'H*', $key{check} }));
     spew($KEYFILE, to_json({ master => unpack 'H*', $m }));
+    repo_publish_key() if $REPO;
 }
 
 sub openssl {    # AES-256; the key goes through a file, because other programs can see a command line
@@ -864,7 +993,7 @@ sub seal {
 }
 sub unseal {    # undef unless this is exactly what one of your computers wrote under this name
     my ($name, $file) = @_;
-    my $d = eval { slurp($file) } // return undef;
+    my $d = eval { read_shared($file) } // return undef;
     return undef if length $d < 48;
     my $mac = substr $d, -32, 32, '';
     return undef unless same_bytes($mac, hmac_sha256("$name\0$d", $key{mac}));
@@ -977,7 +1106,13 @@ sub sync_send {
             substr($d, rindex($d, "\n") + 1) = '' if $k =~ /\.jsonl$/;    # a line that is still being written
             $h = sha256_hex($d);
             $b = hmac_sha256_hex($h, $key{name});
-            if (!-f "$me/b/$b") { spew("$me/b/$b", my $x = seal("file $b", $d)); $sent++; $bytes += length $x }
+            if (!-f "$me/b/$b") {
+                my $x = seal("file $b", $d);
+                if ($REPO && length $x > 95e6) { push @problems, shown($p) . " is too big for GitHub (100 MB), so it wasn't sent"; next }
+                spew("$me/b/$b", $x);
+                $sent++;
+                $bytes += length $x;
+            }
         }
         $cache{$k} = { s => $s[7], m => $s[9], b => $b, h => $h };
         $used{$b} = 1;
@@ -1005,6 +1140,7 @@ sub sync_send {
     }
     $st->{sent} = \%cache;
     unlink "$me/b/$_" for grep { /\A[0-9a-f]{64}\z/ && !$used{$_} } list_dir("$me/b");
+    repo_push($c->{id}) if $REPO;
     say_("Sent:      ", $sent ? plural($sent, 'changed file') . sprintf(' (%.1f MB)', $bytes / 1e6) : 'nothing new');
     say_("  ! $_") for @problems;
 }
@@ -1012,8 +1148,7 @@ sub sync_send {
 sub others {    # the lists of all other computers
     my $c = shift;
     my @r;
-    for my $id (grep { /\A[0-9a-f]{16}\z/ && $_ ne $c->{id} } list_dir("$VAULT/devices")) {
-        next unless -f device_dir($id) . '/index';
+    for my $id (grep { /\A[0-9a-f]{16}\z/ && $_ ne $c->{id} } device_ids()) {
         my $d = unseal("index $id", device_dir($id) . '/index');
         my $ix = defined $d ? eval { from_json($d) } : undef;
         if (ref $ix ne 'HASH') { say_("  ! One computer's list is damaged or still arriving. Sync again in a minute."); next }
@@ -1231,7 +1366,8 @@ sub launcher_path { my $n = shift; return "$WORK/$n." . ($OS eq 'windows' ? 'cmd
 
 sub load_sync {
     my $c = -f $CONF ? eval { from_json(slurp($CONF)) } : undef;
-    stop("Sync isn't set up on this computer yet. Run  /sessionferry:sync  in Claude Code.") unless ref $c eq 'HASH' && $c->{folder} && $c->{id};
+    stop("Sync isn't set up on this computer yet. Run  /sessionferry:sync  in Claude Code.") unless ref $c eq 'HASH' && ($c->{folder} || $c->{repo}) && $c->{id};
+    ($REPO, $GH) = @$c{qw(repo gh)};
     @opt{qw(account retention no-app)} = @$c{qw(account retention no_app)};
     $opt{project} = [map { bytes($_) } @{ $c->{project} }];
     $opt{'app-dir'} = bytes($c->{app_dir}) if $c->{app_dir};
@@ -1241,10 +1377,22 @@ sub load_sync {
 
 sub run_sync_setup {
     my $c = -f $CONF ? eval { from_json(slurp($CONF)) } || {} : {};
-    my $folder = defined $opt{folder} ? canon(chars($opt{folder}), $OS eq 'windows') : $c->{folder} // stop("Which shared folder? Use --folder PATH");
-    stop("--folder needs a full path") unless $folder =~ m{^(?:/|[A-Za-z]:[\\/]|\\\\)};
-    stop("That folder doesn't exist: $folder") unless -d phys(bytes($folder));
-    stop("Choose a folder outside Claude's own: $folder") if under($folder, chars($CLAUDE), $OS eq 'windows');
+    stop("Choose one of --github, --repo and --folder") if 1 < grep { $_ } @opt{qw(github repo folder)};
+    my ($folder, $repo, $gh) = @$c{qw(folder repo gh)};
+    if ($opt{github}) { ($repo, $gh) = github_repo(); $folder = undef }
+    elsif (defined $opt{repo}) {
+        ($repo, $gh, $folder) = chars($opt{repo});
+        stop("Leave the password or token out of the address. Sign in with  gh auth login  instead.") if $repo =~ m{^\w+://[^/@]*:[^/@]*@};
+        stop("--repo needs the address of a git repository, such as https://github.com/you/sessionferry-data.git") unless $repo =~ m{^(?:https://\w|ssh://\w|\w[\w.-]*@[\w.-]+:|/|[A-Za-z]:[\\/])};
+    }
+    elsif (defined $opt{folder}) {
+        ($folder, $repo, $gh) = canon(chars($opt{folder}), $OS eq 'windows');
+        stop("--folder needs a full path") unless $folder =~ m{^(?:/|[A-Za-z]:[\\/]|\\\\)};
+        stop("That folder doesn't exist: $folder") unless -d phys(bytes($folder));
+        stop("Choose a folder outside Claude's own: $folder") if under($folder, chars($CLAUDE), $OS eq 'windows');
+    }
+    stop("Where should it sync? Use --github, --repo URL or --folder PATH") unless defined $folder || defined $repo;
+    stop("git wasn't found.") if $repo && system('git --version >/dev/null 2>&1');
     stop("openssl wasn't found. It comes with macOS and Git for Windows; on Linux, install the openssl package.") if system('openssl version >/dev/null 2>&1');
     my %m = map { $_->[0] => $_ } @{ $c->{map} || [] };
     for my $x (map { chars($_) } @{ $opt{map} }) {
@@ -1254,20 +1402,21 @@ sub run_sync_setup {
         $m{$o} = [$o, $n];
         $c->{map_changed} = 1;
     }
-    my $moved = defined $c->{folder} && $c->{folder} ne $folder;
+    my $moved = $c->{id} && ($c->{repo} // $c->{folder}) ne ($repo // $folder);
     require Sys::Hostname;
     my $name = chars(Sys::Hostname::hostname() // $OS);
     $name =~ s/\..*//s;
     umask 077;
     make_path($WORK);
-    spew($CONF, pretty({ folder => $folder, id => $c->{id} // random_hex(8), name => $c->{name} // $name, map => [map { $m{$_} } sort keys %m],
+    if ($repo) { ($REPO, $GH) = ($repo, $gh); remove_tree($GIT, $SHARED) if $moved; repo_fetch() }    # find sign-in problems now, not later
+    spew($CONF, pretty({ folder => $folder, repo => $repo, gh => $gh, id => $c->{id} // random_hex(8), name => $c->{name} // $name, map => [map { $m{$_} } sort keys %m],
         project => @{ $opt{project} } ? [map { chars($_) } @{ $opt{project} }] : $c->{project} || [], account => $opt{account} // $c->{account},
         retention => $opt{retention} && ($c->{retention} // 1) ? 1 : 0, no_app => $opt{'no-app'} || $c->{no_app} ? 1 : 0,
         claude_dir => $opt{'claude-dir'} ? chars($CLAUDE) : $c->{claude_dir}, app_dir => $opt{'app-dir'} ? chars(phys($opt{'app-dir'})) : $c->{app_dir} }));
     unlink $KEYFILE, $STATE if $moved;
     my $go = write_launcher('sync-sessions', 'sync --wait');
     say_("Sync is set up on this computer.");
-    say_("  Shared folder:  $folder");
+    say_($repo ? "  Private repository:  $repo" : "  Shared folder:  $folder");
     say_("  Only projects:  $_") for map { chars($_) } @{ $opt{project} };
     say_("\nTo sync, on each computer:");
     say_("  1. Quit the Claude app completely.");
@@ -1312,7 +1461,7 @@ sub run_sync {
     spew($STATE, to_json($st));
     stop($err) unless $ok;
     say_($opt{'send-only'} ? "\nDone. To bring in changes from your other computers, quit the Claude app and open  " . shown(launcher_path('sync-sessions'))
-        : "\nDone. Let the cloud drive finish before you sync the other computer. You can open the Claude app now.");
+        : "\nDone. " . ($REPO ? '' : 'Let the cloud drive finish before you sync the other computer. ') . 'You can open the Claude app now.');
 }
 
 # ---------------------------------------------------------------- main
