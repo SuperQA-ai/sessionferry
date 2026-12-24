@@ -1,0 +1,1323 @@
+#!/usr/bin/env perl
+# sessionferry: move Claude Code sessions (desktop app and CLI) between computers.
+# Core Perl only: macOS, most Linux systems and Git for Windows already include it.
+#
+#   sessionferry.pl scan
+#   sessionferry.pl export [--out FILE] [--project PATH ...] [--with-code]
+#   sessionferry.pl plan   --bundle FILE [--map OLD=NEW ...] [--no-code] [--account ACCOUNT/ORG]
+#   sessionferry.pl finish --plan FILE
+#   sessionferry.pl sync-setup --folder SHARED [--map OTHER=HERE ...] [--project PATH ...]
+#   sessionferry.pl sync   [--send-only]
+#
+# Unofficial. It relies on how Claude stores sessions today, which is not documented.
+use strict;
+use warnings;
+use B ();
+use Digest::SHA qw(sha256_hex hmac_sha256 hmac_sha256_hex);
+use Encode qw(decode encode);
+use Errno ();
+use Fcntl qw(:flock);
+use File::Basename qw(basename dirname);
+use File::Copy qw(copy);
+use File::Find ();
+use File::Path qw(make_path remove_tree);
+use Getopt::Long qw(GetOptionsFromArray);
+use IO::Compress::Gzip qw(gzip);
+use IO::Uncompress::Gunzip qw(gunzip);
+use JSON::PP ();
+use POSIX qw(strftime);
+
+our $VERSION = '0.2.0';
+my $FORMAT    = 1;
+my $KEEP_DAYS = 3650;
+my $UUID      = qr/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/;
+
+$| = 1;
+binmode $_, ':encoding(UTF-8)' for *STDOUT, *STDERR;
+
+# ---------------------------------------------------------------- environment
+# SESSIONFERRY_* variables exist so the tests can imitate another computer.
+my $OS = $ENV{SESSIONFERRY_OS}
+    || ($^O eq 'darwin' ? 'macos' : $^O =~ /^(?:cygwin|msys|MSWin32)$/ ? 'windows' : 'linux');
+
+sub phys { my $p = shift; $p =~ s{\\}{/}g if $^O =~ /^(?:cygwin|msys|MSWin32)$/; return $p }
+sub chars { my $s = shift; my $c = eval { decode('UTF-8', $s, Encode::FB_CROAK | Encode::LEAVE_SRC) }; return defined $c ? $c : $s }
+sub bytes { return encode('UTF-8', shift) }
+
+# Where files are on disk (bytes), and how Claude spells that folder in its own files (characters).
+my $HOME = phys($ENV{SESSIONFERRY_HOME} || ($OS eq 'windows' && $ENV{USERPROFILE}) || $ENV{HOME} || die "HOME is not set\n");
+my $NATIVE_HOME = chars($ENV{SESSIONFERRY_NATIVE_HOME} || ($OS eq 'windows' && $ENV{USERPROFILE}) || $HOME);
+my $WORK = "$HOME/sessionferry-files";
+
+my %opt = (map => [], project => [], retention => 1, code => 1);
+my $cmd = shift @ARGV // 'help';
+GetOptionsFromArray(\@ARGV, \%opt,
+    'out=s', 'bundle=s', 'plan=s', 'account=s', 'claude-dir=s', 'app-dir=s',
+    'map=s@', 'project=s@', 'retention!', 'no-app', 'with-code', 'code!', 'ignore-running', 'folder=s', 'send-only', 'wait') or exit 2;
+
+my $CLAUDE = phys($opt{'claude-dir'} || $ENV{CLAUDE_CONFIG_DIR} || "$HOME/.claude");
+
+sub shown { my $p = chars(shift); return $OS eq 'windows' ? canon($p, 1) : $p }
+sub stop { print STDERR "\nSTOPPED: ", @_, "\n"; exit 1 }
+sub say_ { print @_, "\n" }
+
+# ---------------------------------------------------------------- small helpers
+sub slurp { my $p = shift; open my $f, '<:raw', $p or die "$p: $!\n"; local $/; my $d = <$f>; close $f; return $d }
+
+sub spew {    # write a complete file or nothing
+    my ($p, $data) = @_;
+    my $tmp = "$p.sessionferry-tmp";
+    open my $f, '>:raw', $tmp or die "$tmp: $!\n";
+    print {$f} $data or die "$tmp: $!\n";
+    close $f or die "$tmp: $!\n";
+    rename $tmp, $p or die "$p: $!\n";
+}
+
+sub from_json { return JSON::PP->new->utf8->decode(shift) }
+sub to_json   { return JSON::PP->new->utf8->canonical->encode(shift) }
+sub pretty    { return JSON::PP->new->utf8->canonical->pretty->encode(shift) }
+sub list_dir  { my $d = shift; opendir my $h, $d or return; my @e = sort grep { !/^\.\.?$/ } readdir $h; closedir $h; return @e }
+sub plural    { my ($n, $w) = @_; return "$n $w" . ($n == 1 ? '' : 's') }
+
+# Claude names a project's history folder after its path: every other character becomes "-".
+sub enc { my $s = shift; $s =~ s/([^A-Za-z0-9])/ord($1) > 0xFFFF ? '--' : '-'/ge; return $s }
+
+# ---------------------------------------------------------------- path conversion
+sub is_win_path { return $_[0] =~ m{^(?:[A-Za-z]:|\\\\)} }
+
+sub canon {    # one spelling per folder: C:\x for C:/x and Git Bash's /c/x
+    my ($p, $win) = @_;
+    if ($win) { $p =~ s{^/([A-Za-z])(?=/|$)}{\U$1\E:}; $p =~ s{/}{\\}g if is_win_path($p); }
+    $p =~ s{(?<=[^\\/])[\\/]+$}{};
+    return $p;
+}
+sub key { my ($p, $win) = @_; $p = canon($p, $win); $p =~ tr/A-Z/a-z/ if $win; return $p }
+sub under {
+    my ($p, $root, $win) = @_;
+    my ($a, $b) = (key($p, $win), key($root, $win));
+    my $sep = $win ? '\\' : '/';
+    return $a eq $b || index($a, $b . $sep) == 0;
+}
+
+sub mapper {    # longest matching folder wins; undef when nothing matches
+    my ($maps, $win) = @_;
+    my @m = sort { length $b->[0] <=> length $a->[0] } map { [canon($_->[0], $win), canon($_->[1], is_win_path($_->[1]))] } @$maps;
+    return sub {
+        my $p = shift;
+        for my $m (@m) {
+            next unless under($p, $m->[0], $win);
+            my $tail = substr canon($p, $win), length $m->[0];
+            $tail =~ s{\\}{/}g if $win;
+            $tail =~ s{/}{\\}g if is_win_path($m->[1]);
+            return $m->[1] . $tail;
+        }
+        return undef;
+    };
+}
+
+# ---------------------------------------------------------------- finding Claude's files
+sub app_dirs {
+    return phys($opt{'app-dir'}) if $opt{'app-dir'};
+    my @c;
+    if ($OS eq 'macos') { @c = ("$HOME/Library/Application Support/Claude") }
+    elsif ($OS eq 'linux') { @c = (($ENV{XDG_CONFIG_HOME} || "$HOME/.config") . '/Claude') }
+    else {
+        my $roam  = phys($ENV{SESSIONFERRY_HOME} ? "$HOME/AppData/Roaming" : $ENV{APPDATA}      || "$HOME/AppData/Roaming");
+        my $local = phys($ENV{SESSIONFERRY_HOME} ? "$HOME/AppData/Local"   : $ENV{LOCALAPPDATA} || "$HOME/AppData/Local");
+        push @c, "$roam/Claude";
+        push @c, map { "$local/Packages/$_/LocalCache/Roaming/Claude" } grep { /^Claude_/ } list_dir("$local/Packages");
+        push @c, map { "$local/Claude-Data/$_" } grep { /^claude_/i } list_dir("$local/Claude-Data");
+    }
+    my (%seen, @found);
+    for my $d (@c) {
+        next unless -d $d;
+        my @s = stat _;
+        next if $s[1] && $seen{"$s[0]:$s[1]"}++;    # the same folder reached two ways
+        push @found, $d;
+    }
+    # Prefer the folder that already holds sessions.
+    return sort { (-d "$b/claude-code-sessions" ? 1 : 0) <=> (-d "$a/claude-code-sessions" ? 1 : 0) } @found;
+}
+
+sub accounts_in {    # [account, org] pairs that have a folder in the app
+    my $store = shift;
+    my @r;
+    for my $a (grep { /^$UUID$/ } list_dir($store)) { push @r, map { [$a, $_] } grep { /^$UUID$/ } list_dir("$store/$a") }
+    return @r;
+}
+
+sub signed_in {
+    my $f = $ENV{CLAUDE_CONFIG_DIR} && -f "$CLAUDE/.claude.json" ? "$CLAUDE/.claude.json" : "$HOME/.claude.json";
+    my $o = eval { from_json(slurp($f))->{oauthAccount} } || {};
+    return ($o->{accountUuid}, $o->{organizationUuid});
+}
+
+sub app_running {
+    return 0 if $opt{'ignore-running'};
+    if ($OS eq 'macos') { return system('pgrep -xq Claude 2>/dev/null') == 0 }
+    if ($OS eq 'linux') { return system('pgrep -x "claude-desktop|Claude" >/dev/null 2>&1') == 0 }
+    # The command-line tool is also called claude.exe, so look at where the program lives.
+    my $ps = q{@(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -match '\\\\(WindowsApps\\\\Claude_|AnthropicClaude\\\\)' }).Count};
+    open my $p, '-|', 'powershell.exe', '-NoProfile', '-NonInteractive', '-Command', $ps or return 0;
+    my $n = <$p>; close $p;
+    return ($n // '') =~ /^\s*[1-9]/ ? 1 : 0;
+}
+
+sub transcripts_in { my $d = shift; return grep { /\.jsonl$/ && !/^\._/ } list_dir($d) }
+
+sub project_cwd {    # the folder a history folder belongs to, read from its conversations
+    my ($dir, $name, $win) = @_;
+    my $first;
+    for my $f (transcripts_in($dir)) {
+        open my $h, '<:raw', "$dir/$f" or next;
+        my $n = 0;
+        while (my $l = <$h>) {
+            next unless $l =~ /"cwd"\s*:\s*("(?:[^"\\]++|\\.)*+")/;
+            my $c = eval { JSON::PP->new->utf8->allow_nonref->decode($1) } // next;
+            $c = canon($c, $win);
+            if (enc($c) eq $name) { close $h; return $c }
+            $first //= $c;
+            last if ++$n > 500;
+        }
+        close $h;
+    }
+    return $first;
+}
+
+sub has_files { my $d = shift; for (list_dir($d)) { return 1 if -f "$d/$_" || !-l "$d/$_" && -d _ && has_files("$d/$_") } return 0 }
+
+sub inventory {
+    my $win = $OS eq 'windows';
+    my (@projects, @records);
+    my ($app) = app_dirs();
+    my $store = $app ? "$app/claude-code-sessions" : undef;
+    if ($store && !$opt{'no-app'}) {
+        for my $ao (accounts_in($store)) {
+            my ($a, $o) = @$ao;
+            for my $f (grep { /^local_$UUID\.json$/ } list_dir("$store/$a/$o")) {
+                my $path = "$store/$a/$o/$f";
+                my $d = eval { from_json(slurp($path)) };
+                if (!$d || ref $d ne 'HASH' || !$d->{cliSessionId}) { say_("  ! unreadable session record, left out: $f"); next }
+                push @records, { path => $path, account => $a, org => $o, file => $f, title => $d->{title} // '(untitled)',
+                    cwd => $d->{cwd}, cli => $d->{cliSessionId}, archived => $d->{isArchived} ? 1 : 0 };
+            }
+        }
+    }
+    my %by_dir = map { (enc(canon($_->{cwd} // '', $win)) => canon($_->{cwd} // '', $win)) } @records;
+    for my $name (list_dir("$CLAUDE/projects")) {
+        my $dir = "$CLAUDE/projects/$name";
+        next if -l $dir || !-d $dir || !has_files($dir);
+        push @projects, { dir => $name, path => $dir, cwd => $by_dir{$name} // project_cwd($dir, $name, $win), sessions => scalar(transcripts_in($dir)) };
+    }
+    if (my @want = map { chars($_) } @{ $opt{project} }) {
+        my $keep = sub { my $c = shift; return defined $c && grep { under($c, $_, $win) } @want };
+        @projects = grep { $keep->($_->{cwd}) } @projects;
+        @records  = grep { $keep->($_->{cwd}) } @records;
+    }
+    return { app => $app, projects => \@projects, records => \@records };
+}
+
+# ---------------------------------------------------------------- code that isn't safe elsewhere
+sub git_out { my ($d, @a) = @_; open my $p, '-|', 'git', '-C', $d, @a or return; my @l = <$p>; close $p; chomp @l; return @l }
+
+sub code_warnings {
+    my $inv = shift;
+    my (%seen, @out, @loose);
+    for my $p (@{ $inv->{projects} }) {
+        next unless defined $p->{cwd};
+        my $d = phys(bytes($p->{cwd}));
+        next if !-d $d || key($p->{cwd}, $OS eq 'windows') eq key($NATIVE_HOME, $OS eq 'windows');
+        my ($top) = -e "$d/.git" ? ($d) : ();
+        my @kids = $top ? () : map { "$d/$_" } grep { !/^\./ && -d "$d/$_" } list_dir($d);
+        # A folder that only holds repositories is reported one repository at a time.
+        my @check = (grep { -e "$_/.git" } @kids) ? @kids : ($d);
+        for my $c (splice @check, 0, 50) {
+            next if $seen{$c}++;
+            my $show = shown($c);
+            next if grep { index("$c/", "$_/") == 0 } @loose;
+            if (!-e "$c/.git") { push @loose, $c; push @out, "$show: not in git, so copy it yourself"; next }
+            my @w;
+            my $n = () = git_out($c, 'status', '--porcelain');
+            push @w, plural($n, 'uncommitted change') if $n;
+            if (!git_out($c, 'remote')) { push @w, 'no remote' }
+            else { my $u = () = git_out($c, 'log', '--branches', '--not', '--remotes', '--oneline'); push @w, plural($u, 'unpushed commit') if $u }
+            push @out, "$show: " . join(', ', @w) if @w;
+        }
+    }
+    return @out;
+}
+
+sub show_inventory {
+    my $inv = shift;
+    my $n = 0; $n += $_->{sessions} for @{ $inv->{projects} };
+    say_("This computer:  $OS, home folder $NATIVE_HOME");
+    say_("Claude app:     ", $inv->{app} ? shown($inv->{app}) : 'not found (command-line sessions only)');
+    say_("Conversations:  $n in ", plural(scalar @{ $inv->{projects} }, 'project'));
+    say_("App sessions:   ", scalar @{ $inv->{records} });
+    say_("\nProjects:");
+    say_("  ", $_->{cwd} // "(folder unknown) $_->{dir}", '  [', plural($_->{sessions}, 'conversation'), ']') for @{ $inv->{projects} };
+    if (@{ $inv->{records} }) { say_("\nApp sessions:"); say_("  $_->{title}", $_->{archived} ? '  (archived)' : '') for @{ $inv->{records} } }
+    if (!$opt{'with-code'} and my @w = code_warnings($inv)) {
+        say_("\nYour code is NOT in the bundle. These folders have work that may exist only on this computer:");
+        say_("  $_") for @w;
+    }
+}
+
+# ---------------------------------------------------------------- code (only with --with-code)
+# Left behind because the project's own tools recreate them, often differently on another system.
+my %REBUILT = map { $_ => 1 } qw(node_modules .venv __pycache__ .gradle .tox .mypy_cache .pytest_cache);
+
+sub code_roots {    # project folders to pack; one inside another is packed once
+    my $inv = shift;
+    my $win = $OS eq 'windows';
+    my (@in, @not);
+    for my $c (sort { length $a <=> length $b } grep { defined } map { $_->{cwd} } @{ $inv->{projects} }) {
+        next if !-d phys(bytes($c)) || grep { under($c, $_, $win) } @in;
+        if ($c eq '/' || under($NATIVE_HOME, $c, $win) || under($c, "$NATIVE_HOME/.claude", $win)) { push @not, $c }
+        else { push @in, $c }
+    }
+    return (\@in, \@not);
+}
+
+sub survey_code {
+    my ($dir, @avoid) = @_;
+    my %s = (files => [], bytes => 0, links => 0, rebuilt => [], secrets => [], repos => [], worktrees => []);
+    File::Find::find({ no_chdir => 1, follow => 0, wanted => sub {
+        my $p = $File::Find::name;
+        my $b = basename($p);
+        if (-l $p) { $s{links}++; return }
+        if (-d _) {
+            return if $p eq $dir;
+            if ($REBUILT{$b} || $b eq 'venv' && -e "$p/pyvenv.cfg") { push @{ $s{rebuilt} }, $p; $File::Find::prune = 1 }
+            elsif (grep { $p eq $_ } @avoid) { $File::Find::prune = 1 }
+            return;
+        }
+        return if !-f _ || $b eq '.DS_Store' || $b =~ /^\._/ || grep { $p eq $_ } @avoid;
+        push @{ $s{files} }, substr $p, length($dir) + 1;
+        $s{bytes} += -s _;
+        if ($p =~ m{^(.*)/\.git/config$}) {
+            push @{ $s{repos} }, $1;
+            push @{ $s{secrets} }, $p if (eval { slurp($p) } // '') =~ m{://[^/\s:@]*:[^/\s@]+@};    # a token in a remote's address
+        }
+        elsif ($b eq '.git') { push @{ $s{worktrees} }, dirname($p) if (eval { slurp($p) } // '') =~ m{^gitdir:\s*(?:/|[A-Za-z]:)} }
+        elsif ($p !~ m{/\.git/} && ($b =~ /\.env(?:\.[\w-]+)*$/i && $b !~ /\.(?:example|sample|template|dist)$/i
+            || $b =~ /\.(?:pem|key|p12|pfx|jks|keystore)$/i || $b =~ /^id_(?:rsa|dsa|ecdsa|ed25519)$/ || $b =~ /^(?:credentials|service-?account.*)\.json$/i)) {
+            push @{ $s{secrets} }, $p;
+        }
+    } }, $dir);
+    return \%s;
+}
+
+sub copy_code_file {    # like copy_file, and scripts stay runnable
+    my ($from, $to) = @_;
+    copy_file($from, $to);
+    chmod((stat $from)[2] & 0777, $to);
+    return 1;
+}
+
+sub some { my @l = @_; my $more = @l - 20; return ((map { '  ' . shown($_) } splice @l, 0, 20), $more > 0 ? "  and $more more" : ()) }
+
+sub pack_code {    # returns what the manifest says about it
+    my ($inv, $stage, @avoid) = @_;
+    my ($in, $not) = code_roots($inv);
+    my (@code, %all);
+    my $umask = umask 022;    # code keeps ordinary folder permissions; the folder around it is private
+    for my $root (@$in) {
+        my $dir = phys(bytes($root));
+        my $s = survey_code($dir, @avoid);
+        say_(sprintf "Packing code: %s  [%d files, %.1f MB]", $root, scalar @{ $s->{files} }, $s->{bytes} / 1e6);
+        my $id = scalar @code;
+        make_path("$stage/code/$id");
+        for my $f (@{ $s->{files} }) {
+            next if eval { copy_code_file("$dir/$f", "$stage/code/$id/$f") };
+            die $@ if $!{ENOSPC};
+            unlink "$stage/code/$id/$f";
+            push @{ $all{unread} }, "$dir/$f";
+        }
+        # Git for Windows usually converts line endings through a setting that lives outside the
+        # repository. Without it, git on the new computer would call nearly every file changed.
+        my @crlf = grep { ((git_out($_, 'config', 'core.autocrlf'))[0] // '') eq 'true' && !git_out($_, 'config', '--local', 'core.autocrlf') } @{ $s->{repos} };
+        push @code, { id => $id, root => $root, files => scalar @{ $s->{files} }, bytes => $s->{bytes},
+            crlf => [map { chars(length $_ > length $dir ? substr($_, length($dir) + 1) : '.') } @crlf] };
+        for my $k (qw(rebuilt secrets worktrees)) { push @{ $all{$k} }, @{ $s->{$k} } if @{ $s->{$k} } }
+        $all{links} += $s->{links};
+    }
+    umask $umask;
+    if ($all{secrets}) { say_("\nWARNING: these files usually hold passwords or keys, and they ARE in the bundle:"); say_($_) for some(@{ $all{secrets} }) }
+    if ($all{unread})  { say_("\nWARNING: these files couldn't be read and are NOT in the bundle:"); say_($_) for some(@{ $all{unread} }) }
+    if ($all{rebuilt}) { say_("\nLeft out, because your tools recreate them (npm install, pip install and so on):"); say_($_) for some(@{ $all{rebuilt} }) }
+    if ($all{worktrees}) { say_("\nThese are git worktrees. On the new computer, run  git worktree repair  in the main repository:"); say_($_) for some(@{ $all{worktrees} }) }
+    say_("\nLeft out ", plural($all{links}, 'symbolic link'), ". In a git repository,  git status  shows them as deleted and  git restore  brings them back.") if $all{links};
+    say_("\nCode NOT packed, because this is your home folder or Claude's own: $_") for @$not;
+    return \@code;
+}
+
+sub code_plan {    # where packed code goes; a folder with files in it is never touched
+    my ($m, $conv) = @_;
+    return [] unless $opt{code};
+    return [map {
+        my $new = $conv->($_->{root});
+        my $d = defined $new ? phys(bytes($new)) : undef;
+        +{ %$_, new => $new, why => !defined $d ? 'no new folder given' : -d $d ? (list_dir($d) ? "$new already has files" : undef) : -e $d ? "$new already exists" : undef }
+    } sort { length $a->{root} <=> length $b->{root} } @{ $m->{code} || [] }];
+}
+
+sub place_code {
+    my ($from, $c) = @_;
+    my $to = phys(bytes($c->{new}));
+    make_path(dirname($to));
+    rmdir $to if -d $to;
+    if (!rename $from, $to) {    # another disk: copy beside it first, so a half-finished copy is never mistaken for your code
+        my $tmp = "$to.sessionferry-tmp";
+        remove_tree($tmp);
+        make_path($tmp);
+        copy_tree($from, $tmp, \&copy_code_file);
+        rename $tmp, $to or die "$to: $!\n";
+    }
+    return if $OS eq 'windows';
+    for my $r (@{ $c->{crlf} || [] }) {
+        my $f = "$to/" . bytes($r) . '/.git/config';
+        next unless -f $f && !-l $f;
+        open my $h, '>>:raw', $f or next;
+        print {$h} "\n[core]\n\tautocrlf = true\n";
+        close $h;
+    }
+}
+
+# ---------------------------------------------------------------- export
+sub copy_tree {    # regular files only, never through links; returns number of files copied
+    my ($src, $dst, $each) = @_;
+    my $n = 0;
+    File::Find::find({ no_chdir => 1, follow => 0, wanted => sub {
+        my $p = $File::Find::name;
+        return if -l $p || !-f _ || basename($p) =~ /^\._|^\.DS_Store$/;
+        my $to = $dst . substr $p, length $src;
+        $n += $each->($p, $to);
+    } }, $src) if -d $src;
+    return $n;
+}
+
+sub copy_file {
+    my ($from, $to) = @_;
+    make_path(dirname($to));
+    my @s = stat $from;
+    copy($from, $to) or die "$from: $!\n";
+    utime $s[8], $s[9], $to;
+    return 1;
+}
+
+sub run_export {
+    my $inv = inventory();
+    stop("No Claude Code sessions found in ", chars($CLAUDE)) unless @{ $inv->{projects} };
+    umask 077;    # conversations are private
+    my $out = $opt{out} ? phys($opt{out}) : "$WORK/sessionferry-" . strftime('%Y%m%d-%H%M%S', localtime) . '.tar.gz';
+    stop(chars($out), " already exists") if -e $out;
+    make_path(dirname($out));
+    show_inventory($inv);
+    say_("\nPacking...");
+    my $stage = "$out.stage";
+    remove_tree($stage);
+    make_path("$stage/projects");
+    my $ok = eval {
+        copy_tree($_->{path}, "$stage/projects/$_->{dir}", \&copy_file) for @{ $inv->{projects} };
+        copy_file($_->{path}, "$stage/records/$_->{account}/$_->{org}/$_->{file}") for @{ $inv->{records} };
+        copy_file("$CLAUDE/CLAUDE.md", "$stage/CLAUDE.md") if -f "$CLAUDE/CLAUDE.md";
+        my $code = $opt{'with-code'} ? pack_code($inv, $stage, $out, $stage, $WORK) : [];
+        spew("$stage/manifest.json", pretty({
+            format => $FORMAT, tool => $VERSION, os => $OS, home => $NATIVE_HOME,
+            app_dir => $inv->{app} ? chars($inv->{app}) : undef, created => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime),
+            code => $code,
+            projects => [map { { dir => $_->{dir}, cwd => $_->{cwd}, sessions => $_->{sessions} } } @{ $inv->{projects} }],
+            records  => [map { my $r = $_; +{ map { $_ => $r->{$_} } qw(account org file title cwd cli archived) } } @{ $inv->{records} }],
+        }));
+        tar_in($stage, '-czf', '../' . basename($out), 'manifest.json', grep { $_ ne 'manifest.json' } list_dir($stage));
+        1;
+    };
+    my $err = $@;
+    remove_tree($stage);
+    if (!$ok) { unlink $out; stop("Export failed: $err") }
+    say_("\nBundle:  ", shown($out));
+    say_(sprintf 'Size:    %.1f MB', (-s $out) / 1e6);
+    say_("\nKeep it private. It holds your full conversations", $opt{'with-code'} ? ' and your code' : '', ", including any passwords or keys in them.");
+}
+
+# ---------------------------------------------------------------- bundle reading
+sub tar_in {
+    my ($dir, @args) = @_;
+    local $ENV{COPYFILE_DISABLE} = 1;    # no ._ files from macOS
+    run_in($dir, 'tar', @args);
+}
+sub run_in {    # start a program inside a folder, so Windows drive letters never reach it
+    my ($dir, @cmd) = @_;
+    my $pid = fork // die "fork: $!\n";
+    if (!$pid) { chdir $dir or POSIX::_exit(3); { no warnings; exec @cmd } POSIX::_exit(4) }
+    waitpid $pid, 0;
+    die "$cmd[0] failed (exit " . ($? >> 8) . ")\n" if $?;
+}
+sub tar_read {
+    my ($dir, @args) = @_;
+    my $pid = open(my $p, '-|') // die "fork: $!\n";
+    if (!$pid) { chdir $dir or POSIX::_exit(3); { no warnings; exec 'tar', @args } POSIX::_exit(4) }
+    local $/;
+    my $d = <$p>;
+    close $p or die "tar could not read the bundle\n";
+    return $d;
+}
+
+sub read_manifest {
+    my $b = shift;
+    stop("Bundle not found: ", chars($b)) unless -f $b;
+    my $m = eval { from_json(tar_read(dirname($b), '-xzOf', './' . basename($b), 'manifest.json')) };
+    stop("This isn't a SessionFerry bundle: ", chars($b)) unless ref $m eq 'HASH' && $m->{format};
+    stop("This bundle was made by a newer version. Update the plugin first.") if $m->{format} > $FORMAT;
+    return check_manifest($m);
+}
+sub check_manifest {    # nothing in a list from elsewhere may name a place outside Claude's folders
+    my $m = shift;
+    for my $r (@{ $m->{records} }) {
+        stop("The bundle has an unexpected session name") unless "$r->{account}/$r->{org}/$r->{file}" =~ m{\A$UUID/$UUID/local_$UUID\.json\z};
+    }
+    for my $c (@{ $m->{code} || [] }) {
+        stop("The bundle has an unexpected code folder") if $c->{id} !~ /\A\d+\z/ || grep { m{^[/\\]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:[/\\]|$)} } @{ $c->{crlf} || [] };
+    }
+    for my $p (@{ $m->{projects} }) { stop("The bundle has an unexpected folder name") unless $p->{dir} =~ /\A[A-Za-z0-9_.-]+\z/ && $p->{dir} !~ /\A\.+\z/ }
+    return $m;
+}
+
+sub unpack_bundle {    # refuse anything that could write outside the unpack folder
+    my ($b, $to) = @_;
+    my @in = (dirname($b), './' . basename($b));
+    for (split /\n/, tar_read($in[0], '-tzvf', $in[1])) { stop("The bundle contains links or special files, so it was not opened") unless /^[-d]/ }
+    for (split /\n/, tar_read($in[0], '-tzf', $in[1])) {
+        stop("The bundle contains an unsafe path, so it was not opened: $_")
+            if m{^[/\\]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:[/\\]|$)} || !m{^(?:manifest\.json|CLAUDE\.md|(?:projects|records|code)(?:/|$))};
+    }
+    remove_tree($to);
+    make_path($to);
+    rename_safe_extract($b, $to);
+}
+sub rename_safe_extract {
+    my ($b, $to) = @_;
+    my $tmp = "$to/bundle.tar.gz";
+    link($b, $tmp) or copy($b, $tmp) or die "$b: $!\n";
+    tar_in($to, '-xzf', 'bundle.tar.gz');
+    unlink $tmp;
+}
+
+# ---------------------------------------------------------------- import: decide
+sub choose_account {    # returns [account, org] to use instead of the original, or undef to keep it
+    my ($m, $store) = @_;
+    if ($opt{account}) { return [$1, $2] if $opt{account} =~ m{\A($UUID)/($UUID)\z}; stop("--account must look like ACCOUNT/ORGANIZATION") }
+    my %src  = map { $_->{account} => 1 } @{ $m->{records} };
+    my @here = accounts_in($store);
+    my ($me, $org) = signed_in();
+    my %known = map { $_ => 1 } (map { $_->[0] } @here), grep { defined } $me;
+    return undef if !%known || !grep { !$known{$_} } keys %src;
+    push @here, [$me, $org] if $me && $org && !grep { $_->[0] eq $me && $_->[1] eq $org } @here;
+    stop("These sessions belong to a different Claude account than the one on this computer.\n",
+        "Sign in to the Claude app with the original account, or choose one of these with --account:\n",
+        map { "  $_->[0]/$_->[1]\n" } @here);
+}
+
+sub build_plan {
+    my $m   = shift;
+    my $win = $m->{os} eq 'windows';
+    my ($app) = $opt{'no-app'} ? () : app_dirs();
+    my @maps;
+    for my $x (@{ $opt{map} }) {
+        my ($o, $n) = ref $x ? @$x : map { chars($_) } split /=/, $x, 2;
+        stop("--map needs OLD=NEW with two full folder paths, not: ", ref $x ? "@$x" : chars($x))
+            unless defined $n && $o =~ m{^(?:[A-Za-z]:[\\/]?|/|\\\\).} && $n =~ m{^(?:[A-Za-z]:[\\/]?|/|\\\\).};
+        push @maps, [$o, $n];
+    }
+    my %own = map { key($_->[0], $win) => 1 } @maps;
+    my @auto = ([$m->{home}, $NATIVE_HOME]);
+    unshift @auto, [$m->{app_dir}, chars($app)] if $m->{app_dir} && $app;
+    push @maps, grep { !$own{ key($_->[0], $win) } } @auto;
+    my $conv = mapper(\@maps, $win);
+
+    my (@go, @skip, %to_dir);
+    for my $p (@{ $m->{projects} }) {
+        my ($new, $dir) = defined $p->{cwd} ? $conv->($p->{cwd}) : ();
+        if (defined $new) { $dir = enc($new) }
+        elsif (!defined $p->{cwd}) {    # no conversation says which folder this is: match on the encoded name
+            for my $mm (sort { length $b->[0] <=> length $a->[0] } @maps) {
+                my $e = enc(canon($mm->[0], $win));
+                next unless $p->{dir} =~ /\A\Q$e\E(-.*)?\z/;
+                $dir = enc($mm->[1]) . ($1 // '');
+                last;
+            }
+        }
+        if (!defined $dir) { push @skip, { %$p, why => 'no new folder given' }; next }
+        if (length $dir > 200) { push @skip, { %$p, why => 'the new folder path is too long' }; next }
+        # A history folder whose conversations moved into subfolders keeps its own name.
+        push @go, { %$p, new => $new, to => $dir };
+        $to_dir{ $p->{dir} } = $dir;
+    }
+    return { maps => \@maps, conv => $conv, app => $app, go => \@go, skip => \@skip, code => code_plan($m, $conv) };
+}
+
+sub show_plan {
+    my ($m, $pl) = @_;
+    my $twin = is_win_path($NATIVE_HOME);
+    my @coming = map { $_->{new} } grep { !$_->{why} } @{ $pl->{code} };
+    say_("From:  $m->{os}, $m->{home}  (exported $m->{created})");
+    say_("To:    $OS, $NATIVE_HOME\n");
+    say_("Projects:");
+    for my $p (@{ $pl->{go} }) {
+        say_("  ", $p->{cwd} // $p->{dir}, "\n    -> ", $p->{new} // $p->{to}, '  [', plural($p->{sessions}, 'conversation'), ']',
+            defined $p->{new} && !-d phys(bytes($p->{new})) && !grep({ under($p->{new}, $_, $twin) } @coming) ? '  (folder not on this computer yet)' : '');
+    }
+    say_("  SKIPPED ", $_->{cwd} // $_->{dir}, ": $_->{why}") for @{ $pl->{skip} };
+    if (@{ $pl->{code} }) {
+        say_("\nCode:");
+        say_($_->{why} ? "  NOT COPIED $_->{root}: $_->{why}" : sprintf '  %s  [%d files, %.1f MB]', $_->{new}, $_->{files}, $_->{bytes} / 1e6) for @{ $pl->{code} };
+    }
+    say_("\nApp sessions: ", scalar @{ $m->{records} });
+    say_("  $_->{title}", $_->{archived} ? '  (archived)' : '') for @{ $m->{records} };
+    say_("\nAlso: ", $opt{retention}
+        ? "cleanupPeriodDays is raised to $KEEP_DAYS in Claude's settings, because Claude Code deletes\nconversations older than 30 days by default."
+        : "Claude's cleanup setting is left alone, so conversations older than 30 days may be deleted.");
+}
+
+sub write_launcher {    # a file to double-click; it runs its own copy of this script, outside the Claude app
+    my ($name, $args) = @_;
+    my $go = launcher_path($name);
+    if (!-e "$WORK/sessionferry.pl" || slurp($0) ne slurp("$WORK/sessionferry.pl")) {
+        spew("$WORK/sessionferry.pl", slurp($0));
+    }
+    if ($OS eq 'windows') {
+        chomp(my $git = `cygpath -w / 2>/dev/null` // '');
+        $git =~ s{\\$}{};
+        $args =~ s{HERE/(\S+)}{"%~dp0$1"}g;
+        spew($go, join "\r\n", '@echo off', $git ? qq{set "PATH=$git\\usr\\bin;$git\\cmd;%PATH%"} : (), qq{perl "%~dp0sessionferry.pl" $args}, 'pause', '');
+    } else {
+        $args =~ s{HERE/}{./}g;
+        spew($go, qq{#!/bin/bash\ncd "\$(dirname "\$0")" && perl ./sessionferry.pl $args\n});
+        chmod 0755, $go;
+    }
+    return $go;
+}
+
+sub run_plan {
+    my $b = phys($opt{bundle} // stop("Which bundle? Use --bundle FILE"));
+    my $m = read_manifest($b);
+    my $pl = build_plan($m);
+    show_plan($m, $pl);
+    if (@{ $m->{records} } && !$opt{'no-app'}) {
+        stop("The Claude app has no data on this computer yet. Install it, sign in, open the Code tab once, then plan again.") unless $pl->{app};
+        choose_account($m, "$pl->{app}/claude-code-sessions");
+    }
+    # The app must be closed while its records are added, so the last step runs outside it.
+    make_path($WORK);
+    my $abs = $b =~ m{^(?:/|[A-Za-z]:)} ? $b : do { require Cwd; Cwd::getcwd() . "/$b" };
+    spew("$WORK/plan.json", pretty({ bundle => chars($abs), map => $pl->{maps}, account => $opt{account}, retention => $opt{retention} ? 1 : 0, code => $opt{code} ? 1 : 0,
+        no_app => $opt{'no-app'} ? 1 : 0, claude_dir => $opt{'claude-dir'} && chars($CLAUDE), app_dir => $opt{'app-dir'} && chars(phys($opt{'app-dir'})) }));
+    my $go = write_launcher('finish-import', 'finish --plan HERE/plan.json');
+    say_("\nNothing has been imported yet. To finish:");
+    say_("  1. Quit the Claude app completely.");
+    say_($OS eq 'linux' ? "  2. Run:  bash \"" . chars($go) . '"' : "  2. Double-click:  " . shown($go));
+    say_("  3. Open the Claude app and look in the Code tab.");
+}
+
+# ---------------------------------------------------------------- import: do it
+sub protect_history {    # before any old conversation lands, or the next start could delete it
+    my $f = "$CLAUDE/settings.json";
+    my $s = {};
+    if (-f $f && -s _) {
+        $s = eval { from_json(slurp($f)) };
+        stop("Couldn't read ", chars($f), ". Fix it, or add  \"cleanupPeriodDays\": $KEEP_DAYS  yourself and plan again with --no-retention.") unless ref $s eq 'HASH';
+    }
+    return if ($s->{cleanupPeriodDays} // 0) >= $KEEP_DAYS;
+    $s->{cleanupPeriodDays} = $KEEP_DAYS;
+    make_path($CLAUDE);
+    spew(-l $f ? readlink_abs($f) : $f, pretty($s));
+}
+sub readlink_abs { my $f = shift; my $t = readlink $f; return $t =~ m{^/} ? $t : dirname($f) . "/$t" }
+
+sub cwd_fixer {    # only the "cwd" fields change; everything said stays byte for byte
+    my $conv = shift;
+    my $js = JSON::PP->new->utf8->allow_nonref;
+    my %memo;
+    return sub {
+        my $l = shift;
+        $l =~ s{("cwd"\s*:\s*)("(?:[^"\\]++|\\.)*+")}{
+            my ($k, $v) = ($1, $2);
+            $memo{$v} //= do { my $n = eval { $conv->($js->decode($v)) }; defined $n ? $js->encode($n) : $v };
+            $k . $memo{$v}
+        }ge;
+        return $l;
+    };
+}
+sub convert_transcript {
+    my ($from, $to, $conv) = @_;
+    my $fix = cwd_fixer($conv);
+    make_path(dirname($to));
+    my @s = stat $from;
+    my $tmp = "$to.sessionferry-tmp";
+    open my $i, '<:raw', $from or die "$from: $!\n";
+    open my $o, '>:raw', $tmp or die "$tmp: $!\n";
+    while (my $l = <$i>) {
+        print {$o} $fix->($l) or die "$tmp: $!\n";
+    }
+    close $i;
+    close $o or die "$tmp: $!\n";
+    utime $s[8], $s[9], $tmp if $opt{retention};    # keep the original date, so lists stay in order
+    rename $tmp, $to or die "$to: $!\n";
+}
+
+sub is_text { my $f = B::svref_2object(\$_[0])->FLAGS; return ($f & B::SVp_POK()) && !($f & (B::SVp_IOK() | B::SVp_NOK())) }
+sub convert_paths {
+    my ($x, $conv) = @_;
+    for my $v (ref $x eq 'HASH' ? values %$x : ref $x eq 'ARRAY' ? @$x : ()) {
+        if (ref $v) { convert_paths($v, $conv) }
+        elsif (defined $v && is_text($v) && $v =~ m{^(?:[A-Za-z]:[\\/]|/|\\\\)}) { my $n = $conv->($v); $v = $n if defined $n }
+    }
+}
+
+sub localized_record {    # an app session from another computer, made fit for this one
+    my ($d, $conv, $acct) = @_;
+    delete $d->{promptAppendSnapshot};    # describes the old computer; the app writes a new one
+    $d->{permissionMode} = 'default' if ($d->{permissionMode} // '') eq 'bypassPermissions';
+    if ($acct) { delete $d->{bridgeSessionIds}; $d->{remoteMcpServersConfig} = [] if $d->{remoteMcpServersConfig} }
+    convert_paths($d, $conv);
+    return $d;
+}
+
+sub run_finish {
+    my $f = phys($opt{plan} // stop("Which plan? Use --plan FILE"));
+    my $saved = eval { from_json(slurp($f)) } or stop("Couldn't read the plan: ", chars($f));
+    @opt{qw(map account retention code no-app)} = @$saved{qw(map account retention code no_app)};
+    $opt{'app-dir'} ||= bytes($saved->{app_dir}) if $saved->{app_dir};
+    $CLAUDE = bytes($saved->{claude_dir}) if $saved->{claude_dir};
+    stop("The Claude app is still open. Quit it completely, then run this again.") if app_running();
+
+    my $b = bytes($saved->{bundle});
+    my $m = read_manifest($b);
+    my $pl = build_plan($m);
+    my ($conv, $store, $acct) = ($pl->{conv});
+    if (@{ $m->{records} } && !$opt{'no-app'}) {
+        stop("The Claude app has no data on this computer yet. Open it, sign in, open the Code tab once, quit it, then run this again.") unless $pl->{app};
+        $store = "$pl->{app}/claude-code-sessions";
+        $acct = choose_account($m, $store);
+    }
+    make_path($WORK);
+    my $un = "$WORK/unpacked";
+    say_("Unpacking...");
+    unpack_bundle($b, $un);
+    my $umask = umask 077;    # conversations are private
+    protect_history() if $opt{retention};
+
+    say_("Copying conversations...");
+    my ($added, $kept) = (0, 0);
+    for my $p (@{ $pl->{go} }) {
+        $added += copy_tree("$un/projects/$p->{dir}", "$CLAUDE/projects/$p->{to}", sub {
+            my ($from, $to) = @_;
+            if (-e $to) { $kept++; return 0 }    # never replace what's already here
+            $to =~ /\.jsonl$/ ? convert_transcript($from, $to, $conv) : copy_file($from, $to);
+            return 1;
+        });
+    }
+    if (-f "$un/CLAUDE.md" && !-e "$CLAUDE/CLAUDE.md") { copy_file("$un/CLAUDE.md", "$CLAUDE/CLAUDE.md"); $added++ }
+
+    my ($new, $there, @problems) = (0, 0);
+    if ($store) {
+        say_("Adding app sessions...");
+        for my $r (@{ $m->{records} }) {
+            my $cwd = $conv->($r->{cwd} // '');
+            if (!defined $cwd) { push @problems, "$r->{title}: skipped, no new folder given for " . ($r->{cwd} // 'it'); next }
+            my $dir = "$store/" . ($acct ? "$acct->[0]/$acct->[1]" : "$r->{account}/$r->{org}");
+            if (-e "$dir/$r->{file}") { $there++; next }
+            my $d = eval { from_json(slurp("$un/records/$r->{account}/$r->{org}/$r->{file}")) };
+            if (ref $d ne 'HASH') { push @problems, "$r->{title}: its record couldn't be read"; next }
+            if (($d->{cliSessionId} // '') !~ /\A$UUID\z/ || !-f "$CLAUDE/projects/" . enc($cwd) . "/$d->{cliSessionId}.jsonl") {
+                push @problems, "$r->{title}: skipped, its conversation isn't in the bundle"; next;
+            }
+            make_path($dir);
+            spew("$dir/$r->{file}", to_json(localized_record($d, $conv, $acct)));
+            $new++;
+            say_("  + $r->{title}");
+        }
+    }
+    umask $umask;
+    my @placed;
+    for my $c (@{ $pl->{code} }) {
+        next if $c->{why};
+        say_("Copying code to $c->{new}...");
+        if (eval { place_code("$un/code/$c->{id}", $c); 1 }) { push @placed, $c }
+        else { chomp(my $e = chars($@)); push @problems, "Code for $c->{new} wasn't copied: $e" }
+    }
+    remove_tree($un);
+    say_("\nDone.");
+    say_("  ", plural($added, 'conversation file'), " added", $kept ? ", $kept already here and left alone" : '');
+    say_("  ", plural($new, 'app session'), " added", $there ? ", $there already here and left alone" : '') if $store;
+    say_("  Code: $_->{new}  [", plural($_->{files}, 'file'), ']') for @placed;
+    say_("  ! Code not copied, $_->{why}. It's still in the bundle.") for grep { $_->{why} } @{ $pl->{code} };
+    say_("  SKIPPED $_->{cwd}: $_->{why}") for grep { defined $_->{cwd} } @{ $pl->{skip} };
+    say_("  ! $_") for @problems;
+    for my $p (grep { defined $_->{new} && !-d phys(bytes($_->{new})) } @{ $pl->{go} }) { say_("  ! Put your code at $p->{new} before you continue those sessions") }
+    say_("\nOpen the Claude app and look in the Code tab, or run  claude --resume  in the project folder.");
+    say_("Once everything looks right, delete the bundle: ", shown($b));
+}
+
+# ---------------------------------------------------------------- sync: the shared folder
+# FOLDER/sessionferry-sync/vault.json            how the key is made from the passphrase (nothing secret)
+# FOLDER/sessionferry-sync/devices/<id>/index    one computer's list of sessions, encrypted
+# FOLDER/sessionferry-sync/devices/<id>/b/<name> its files, encrypted
+# Every computer writes only below its own id, so a cloud drive never sees two writers of one file.
+my ($CONF, $STATE, $KEYFILE) = map { "$WORK/$_" } qw(sync.json sync-state.json sync.key);
+my $ROUNDS = 600_000;
+my (%key, $VAULT, $TMP);
+END { my $rc = $?; remove_tree($TMP) if $TMP; $? = $rc }
+
+sub random_hex { my $n = shift; open my $f, '<:raw', '/dev/urandom' or die "/dev/urandom: $!\n"; read($f, my $b, $n) == $n or die "/dev/urandom: short read\n"; return unpack 'H*', $b }
+
+sub stretch {    # PBKDF2-HMAC-SHA256, first block
+    my ($pass, $salt, $rounds) = @_;
+    my $out = my $u = hmac_sha256($salt . pack('N', 1), $pass);
+    $out ^= ($u = hmac_sha256($u, $pass)) for 2 .. $rounds;
+    return $out;
+}
+
+sub use_master {
+    my $m = shift;
+    %key = map { $_ => hmac_sha256("sessionferry $_", $m) } qw(enc mac name check);
+}
+
+sub same_bytes { my ($x, $y) = @_; return length $x == length $y && ($x ^ $y) !~ /[^\0]/ }
+
+sub ask_hidden {
+    my $q = shift;
+    local $SIG{INT} = sub { system('stty', 'echo'); print "\n"; exit 1 };
+    print $q;
+    system('stty', '-echo');
+    my $l = <STDIN>;
+    system('stty', 'echo');
+    print "\n";
+    $l //= '';
+    $l =~ s/[\r\n]+\z//;
+    return $l;
+}
+
+sub open_vault {    # the passphrase is only ever typed into a terminal, never into a Claude chat
+    my $c = shift;
+    $VAULT = phys(bytes($c->{folder})) . '/sessionferry-sync';
+    stop("The shared folder isn't there: $c->{folder}\nIs the cloud drive running and signed in?") unless -d dirname($VAULT);
+    my $v = -f "$VAULT/vault.json" ? eval { from_json(slurp("$VAULT/vault.json")) } : undef;
+    stop("$c->{folder} has a damaged sessionferry-sync/vault.json. Wait for the cloud drive to finish, then try again.")
+        if -f "$VAULT/vault.json" && !(ref $v eq 'HASH' && ($v->{salt} // '') =~ /\A[0-9a-f]{32}\z/ && ($v->{check} // '') =~ /\A[0-9a-f]{64}\z/ && ($v->{rounds} // '') =~ /\A\d{1,8}\z/);
+    stop("This sync folder was made by a newer version. Update the plugin first.") if $v && $v->{format} > $FORMAT;
+    if (my $k = -f $KEYFILE ? eval { from_json(slurp($KEYFILE)) } : undef) {
+        stop("The sync data that was in $c->{folder} is gone. If the cloud drive is still downloading, wait and try again.\nTo start over, delete ", shown($KEYFILE), " first.") unless $v;
+        use_master(pack 'H*', $k->{master});
+        return if same_bytes(pack('H*', $v->{check}), $key{check});
+        stop("The sync folder was set up again with another passphrase. Delete ", shown($KEYFILE), " and run this again to type the new one.");
+    }
+    my $given = $ENV{SESSIONFERRY_PASSPHRASE};    # for the tests
+    stop("This needs your passphrase once. Double-click  ", shown(launcher_path('sync-sessions')), "  and type it there.") unless defined $given || -t STDIN;
+    if ($v) {
+        stop("The sync folder has unexpected settings, so it was not used.") if $v->{rounds} < $ROUNDS;
+        say_("Type the passphrase you chose on your other computer. Nothing appears while you type.");
+        for my $try (1 .. 3) {
+            use_master(my $m = stretch($given // ask_hidden('Passphrase: '), pack('H*', $v->{salt}), $v->{rounds}));
+            if (same_bytes(pack('H*', $v->{check}), $key{check})) { spew($KEYFILE, to_json({ master => unpack 'H*', $m })); return }
+            last if defined $given;
+            say_("That isn't the passphrase used on the other computer.");
+        }
+        stop("Wrong passphrase. Nothing was synced.");
+    }
+    say_("This is the first computer to use this folder.");
+    say_("If you already set up another one, close this window and wait until the cloud drive has finished.\n");
+    say_("Choose a passphrase of at least 12 characters. You'll type it once on each computer.");
+    say_("It can't be recovered, so keep it in your password manager. Nothing appears while you type.");
+    my $p;
+    while (1) {
+        $p = $given // ask_hidden('Passphrase: ');
+        if (length $p < 12) { stop("The passphrase needs at least 12 characters.") if defined $given; say_("Use at least 12 characters."); next }
+        last if defined $given || ask_hidden('Again:      ') eq $p;
+        say_("Those were different. Try again.");
+    }
+    my $salt = random_hex(16);
+    use_master(my $m = stretch($p, pack('H*', $salt), $ROUNDS));
+    make_path("$VAULT/devices");
+    spew("$VAULT/README.txt", "Encrypted Claude Code sessions, synced by SessionFerry. Don't edit or move these files.\n");
+    spew("$VAULT/vault.json", pretty({ format => $FORMAT, salt => $salt, rounds => $ROUNDS, check => unpack 'H*', $key{check} }));
+    spew($KEYFILE, to_json({ master => unpack 'H*', $m }));
+}
+
+sub openssl {    # AES-256; the key goes through a file, because other programs can see a command line
+    my ($data, @how) = @_;
+    if (!$TMP) { $TMP = "$WORK/sync-tmp"; remove_tree($TMP); make_path($TMP); spew("$TMP/k", unpack('H*', $key{enc}) . "\n") }
+    spew("$TMP/in", $data);
+    unlink "$TMP/out";
+    run_in($TMP, 'openssl', 'enc', @how, '-aes-256-cbc', '-pbkdf2', '-iter', '1000', '-md', 'sha256', '-pass', 'file:k', '-in', 'in', '-out', 'out');
+    my $r = slurp("$TMP/out");
+    unlink "$TMP/in", "$TMP/out";
+    return $r;
+}
+
+sub seal {
+    my ($name, $data) = @_;
+    gzip(\$data => \my $z) or die "gzip failed\n";
+    my $c = openssl($z, '-e', '-salt');
+    return $c . hmac_sha256("$name\0$c", $key{mac});
+}
+sub unseal {    # undef unless this is exactly what one of your computers wrote under this name
+    my ($name, $file) = @_;
+    my $d = eval { slurp($file) } // return undef;
+    return undef if length $d < 48;
+    my $mac = substr $d, -32, 32, '';
+    return undef unless same_bytes($mac, hmac_sha256("$name\0$d", $key{mac}));
+    my $z = openssl($d, '-d');
+    gunzip(\$z => \my $out) or return undef;
+    return $out;
+}
+
+# ---------------------------------------------------------------- sync: comparing
+sub name_uuid { my $h = sha256_hex(join "\0", @_); return join '-', substr($h, 0, 8), substr($h, 8, 4), '4' . substr($h, 13, 3), 'a' . substr($h, 17, 3), substr($h, 20, 12) }
+
+# Each message has its own id and conversations only grow at the end, so ids show which copy is ahead.
+# Lines without an id are the app's own notes (title, mode, costs); they don't count as a difference.
+sub lines {    # by searching, not matching: single lines can be many megabytes long
+    my ($at, @l) = (0);
+    while ((my $i = index $_[0], "\n", $at) >= 0) { push @l, substr $_[0], $at, $i + 1 - $at; $at = $i + 1 }
+    push @l, substr $_[0], $at if $at < length $_[0];
+    return @l;
+}
+sub message_ids {
+    my @r;
+    my $n = 0;
+    for my $l (lines($_[0])) { $n++; my @u = $l =~ /"uuid"\s*:\s*"($UUID)"/g; push @r, [join(',', @u), $n] if @u }
+    return \@r;
+}
+sub starts_with { my ($long, $short) = @_; return 0 if @$short > @$long; $long->[$_][0] eq $short->[$_][0] or return 0 for 0 .. $#$short; return 1 }
+
+sub safe_rel { my $p = shift; return $p !~ m{[\\:\0-\x1f]|//|^/|/$} && !grep({ /\A\.{1,2}\z/ } split m{/}, $p) && $p =~ m{\A[A-Za-z0-9_.-]+/.} }
+
+sub local_files {    # every file in Claude's history folders: "folder/rest" => path; and conversations by id
+    my (%f, %id);
+    for my $d (list_dir("$CLAUDE/projects")) {
+        next if -l "$CLAUDE/projects/$d" || !-d "$CLAUDE/projects/$d";
+        File::Find::find({ no_chdir => 1, follow => 0, wanted => sub {
+            my $p = $File::Find::name;
+            return if -l $p || !-f _ || basename($p) =~ /^\._|^\.DS_Store$|\.sessionferry-tmp$/;
+            my $k = chars(substr $p, length("$CLAUDE/projects/"));
+            $f{$k} = $p;
+            $id{$1} //= $p if $k =~ m{\A[^/]+/($UUID)\.jsonl\z};
+        } }, "$CLAUDE/projects/$d");
+    }
+    return (\%f, \%id);
+}
+
+sub local_records {    # app session file name => its copies (one per account that lists it)
+    my $app = shift;
+    my %r;
+    return \%r if !$app || $opt{'no-app'};
+    for my $ao (accounts_in("$app/claude-code-sessions")) {
+        my $d = "$app/claude-code-sessions/$ao->[0]/$ao->[1]";
+        for my $f (grep { /^local_$UUID\.json$/ } list_dir($d)) {
+            my $doc = eval { from_json(slurp("$d/$f")) };
+            push @{ $r{$f} }, { path => "$d/$f", doc => $doc } if ref $doc eq 'HASH' && $doc->{cliSessionId};
+        }
+    }
+    return \%r;
+}
+
+# Title and archived state: the latest change wins. "When" is the sync that first noticed it.
+my @CHOICES = qw(title isArchived);
+sub plain { my $v = shift; return !defined $v ? '' : ref $v ? ($v ? 1 : 0) : $v }
+sub notice_choices {
+    my ($st, $recs) = @_;
+    for my $f (keys %$recs) {
+        for my $k (@CHOICES) {
+            my $v = plain($recs->{$f}[0]{doc}{$k});
+            my $was = $st->{choice}{$f}{$k};
+            $st->{choice}{$f}{$k} = { v => $v, t => $was ? time : 0 } if !$was || $was->{v} ne $v;
+        }
+    }
+}
+# Where a session stands; taken from the other computer when its conversation is ahead.
+my @PROGRESS = qw(cliSessionId priorCliSessionIds priorCliSessionLeftAt lastActivityAt lastAssistantCliSessionId lastAssistantUuid
+    lastTurnEdgeAt latestUserFrameAt completedTurns postTurnSummary postTurnSummaryFor turnWrapUp lastTurnReport lastTurnCutShort
+    rewindEdges turnOpenAt turnOpenFor interruptedAwaitingPerson interruptedByQuitAt model effort);
+
+sub remember_version {    # the versions a notes file has had, oldest first
+    my ($st, $k, @h) = @_;
+    my $w = $st->{versions}{$k} ||= [];
+    for my $h (@h) { @$w = ((grep { $_ ne $h } @$w), $h) }
+    splice @$w, 0, @$w - 50 if @$w > 50;
+}
+
+# ---------------------------------------------------------------- sync: send
+sub device_dir { return "$VAULT/devices/$_[0]" }
+
+sub sync_send {
+    my ($c, $st) = @_;
+    my $inv = inventory();
+    my $me = device_dir($c->{id});
+    make_path("$me/b");
+    my (@files, %used, @problems);
+    my ($sent, $bytes) = (0, 0);
+    my ($all) = local_files();
+    my $recs = local_records($inv->{app});
+    notice_choices($st, $recs);
+    my %cache;
+    my %mine = map { $_->{dir} => 1 } @{ $inv->{projects} };
+    for my $k (sort keys %$all) {
+        my ($dir) = $k =~ m{\A([^/]+)/} or next;
+        next unless $mine{$dir} && safe_rel($k);
+        my $p = $all->{$k};
+        my @s = stat $p or next;
+        my $was = $st->{sent}{$k};
+        my ($b, $h);
+        if ($was && $was->{s} == $s[7] && $was->{m} == $s[9] && -f "$me/b/$was->{b}") { ($b, $h) = @$was{qw(b h)} }
+        else {
+            my $d = eval { slurp($p) };
+            if (!defined $d) { push @problems, shown($p) . " couldn't be read"; next }
+            substr($d, rindex($d, "\n") + 1) = '' if $k =~ /\.jsonl$/;    # a line that is still being written
+            $h = sha256_hex($d);
+            $b = hmac_sha256_hex($h, $key{name});
+            if (!-f "$me/b/$b") { spew("$me/b/$b", my $x = seal("file $b", $d)); $sent++; $bytes += length $x }
+        }
+        $cache{$k} = { s => $s[7], m => $s[9], b => $b, h => $h };
+        $used{$b} = 1;
+        my %e = (p => $k, b => $b, h => $h, t => $s[9]);
+        if ($k =~ /\.jsonl$/) { $e{root} = $st->{root}{$1} if $k =~ m{\A[^/]+/($UUID)\.jsonl\z} && $st->{root}{$1} }
+        else { remember_version($st, $k, $h); $e{was} = $st->{versions}{$k} }
+        push @files, \%e;
+        $st->{known}{$k} = 1;
+        $st->{known}{$1} = 1 if $k =~ m{\A[^/]+/($UUID)\.jsonl\z};
+    }
+    my @records;
+    for my $r (@{ $inv->{records} }) {
+        my $doc = eval { from_json(slurp($r->{path})) } or next;
+        delete @$doc{qw(promptAppendSnapshot bridgeSessionIds)};    # these belong to this computer
+        push @records, { (map { $_ => $r->{$_} } qw(account org file title cwd cli archived)), doc => $doc, choice => $st->{choice}{ $r->{file} } };
+        $st->{known}{ $r->{file} } = 1;
+    }
+    my $ix = { format => $FORMAT, tool => $VERSION, os => $OS, home => $NATIVE_HOME, app_dir => $inv->{app} ? chars($inv->{app}) : undef, name => $c->{name},
+        maps => $c->{map}, files => \@files, records => \@records, projects => [map { { dir => $_->{dir}, cwd => $_->{cwd}, sessions => $_->{sessions} } } @{ $inv->{projects} }] };
+    my $sum = sha256_hex(to_json($ix));
+    if (($st->{index} // '') ne $sum || !-f "$me/index") {
+        $ix->{created} = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime);
+        spew("$me/index", seal("index $c->{id}", to_json($ix)));    # after the files it lists
+        $st->{index} = $sum;
+    }
+    $st->{sent} = \%cache;
+    unlink "$me/b/$_" for grep { /\A[0-9a-f]{64}\z/ && !$used{$_} } list_dir("$me/b");
+    say_("Sent:      ", $sent ? plural($sent, 'changed file') . sprintf(' (%.1f MB)', $bytes / 1e6) : 'nothing new');
+    say_("  ! $_") for @problems;
+}
+
+sub others {    # the lists of all other computers
+    my $c = shift;
+    my @r;
+    for my $id (grep { /\A[0-9a-f]{16}\z/ && $_ ne $c->{id} } list_dir("$VAULT/devices")) {
+        next unless -f device_dir($id) . '/index';
+        my $d = unseal("index $id", device_dir($id) . '/index');
+        my $ix = defined $d ? eval { from_json($d) } : undef;
+        if (ref $ix ne 'HASH') { say_("  ! One computer's list is damaged or still arriving. Sync again in a minute."); next }
+        if ($ix->{format} > $FORMAT) { say_("  ! $ix->{name} uses a newer version. Update the plugin here."); next }
+        check_manifest($ix);
+        $ix->{id} = $id;
+        push @r, $ix;
+    }
+    return @r;
+}
+
+# ---------------------------------------------------------------- sync: receive
+sub put_text {    # replace a file only if nothing else changed it since it was read
+    my ($p, $data, $time, $seen) = @_;
+    if ($seen) { my @s = stat $p; die shown($p) . " is in use. Close Claude and sync again.\n" unless @s && $s[7] == $seen->[7] && $s[9] == $seen->[9] }
+    make_path(dirname($p));
+    spew($p, $data);
+    utime $time, $time, $p if $time;
+}
+
+sub sync_receive {
+    my ($c, $st, @from) = @_;
+    my ($files, $ids) = local_files();
+    my $inv = do { local $opt{project} = []; inventory() };
+    my $app = $opt{'no-app'} ? undef : $inv->{app};
+    my $recs = local_records($app);
+    notice_choices($st, $recs);
+    my $win = $OS eq 'windows';
+    my %n;
+    my (@both, @problems, %nowhere);
+
+    for my $ix (@from) {
+        my $dev = $ix->{id};
+        my $remote_win = $ix->{os} eq 'windows';
+        # The other computer's own --map choices also work in reverse, for folders this computer really has.
+        my @back = grep { my $o = $_->[1]; grep { defined $_->{cwd} && under($_->{cwd}, $o, $win) } @{ $inv->{projects} } } map { [$_->[1], $_->[0]] } @{ $ix->{maps} || [] };
+        my %own = map { key($_->[0], $remote_win) => 1 } @{ $c->{map} };
+        local $opt{map} = [@{ $c->{map} }, grep { !$own{ key($_->[0], $remote_win) } } @back];
+        my $pl = build_plan($ix);
+        my $conv = $pl->{conv};
+        my $acct = $app && choose_account($ix, "$app/claude-code-sessions");    # stops before anything is written
+        my %to = map { $_->{dir} => $_->{to} } @{ $pl->{go} };
+        $nowhere{ $_->{cwd} // $_->{dir} } = $ix->{name} for @{ $pl->{skip} };
+        my $seen = $st->{seen}{$dev} ||= {};
+        my $as   = $st->{as}{$dev}   ||= {};    # their conversation id => ours
+        my %ahead;
+        my $fetch = sub {
+            my $e = shift;
+            die "unexpected name in $ix->{name}'s list\n" unless safe_rel($e->{p}) && $e->{b} =~ /\A[0-9a-f]{64}\z/;
+            return unseal("file $e->{b}", device_dir($dev) . "/b/$e->{b}") // die "$ix->{name}: a file is still arriving. Sync again in a minute.\n";
+        };
+        my $localize = sub {    # their lines, with this computer's folders
+            my ($text, $theirs, $ours) = @_;
+            my $fix = cwd_fixer($conv);
+            $text = $fix->($text);
+            $text =~ s/("sessionId"\s*:\s*)"\Q$theirs\E"/$1"$ours"/g if $theirs ne $ours;
+            return $text;
+        };
+        my $extend = sub {    # add what they have after our last common message
+            my ($p, $mine, $their_text, $theirs, $ours, $e) = @_;
+            my @seen = stat $p;
+            my ($m, $t) = (message_ids($mine), message_ids($their_text));
+            my $from = @$m ? $t->[$#$m][1] : 0;
+            my @l = lines($their_text);
+            $mine .= "\n" if length $mine && substr($mine, -1) ne "\n";
+            put_text($p, $mine . $localize->(join('', @l[$from .. $#l]), $theirs, $ours), $e->{t}, \@seen);
+        };
+
+        # Conversations first; what belongs to them follows.
+        my @talks = grep { $_->{p} =~ m{\A[^/]+/$UUID\.jsonl\z} } @{ $ix->{files} };
+        for my $e (@talks) {
+            my ($dir, $r) = $e->{p} =~ m{\A([^/]+)/($UUID)\.jsonl\z};
+            next if !defined $to{$dir} || ($seen->{ $e->{p} } // '') eq $e->{b};
+            eval {
+                my $root = ($e->{root} // '') =~ /\A$UUID\z/ ? $e->{root} : $st->{root}{$r} // $r;
+                my @family = grep { $ids->{$_} } $r, grep { $_ ne $r } $root, grep { $st->{root}{$_} eq $root } sort keys %{ $st->{root} || {} };
+                my $gone = $st->{known}{$r} && !$ids->{$r} && !$as->{$r};
+                if (!($gone && !@family)) {
+                    my $text = $fetch->($e);
+                    my $t = message_ids($text);
+                    my %text = map { $_ => slurp($ids->{$_}) } @family;
+                    my %mine = map { $_ => message_ids($text{$_}) } @family;
+                    my ($has)    = grep { starts_with($mine{$_}, $t) } @family;
+                    my ($behind) = grep { starts_with($t, $mine{$_}) } @family;
+                    if (defined $has) { $as->{$r} = $has }
+                    elsif (defined $behind) {
+                        $extend->($ids->{$behind}, $text{$behind}, $text, $r, $behind, $e);
+                        $as->{$r} = $behind; $ahead{$behind} = 1; $n{continued}++;
+                    }
+                    elsif (!$gone) {
+                        my $id = $ids->{$r} ? name_uuid($root, map { $_->[0] } @$t) : $r;
+                        my $p = "$CLAUDE/projects/$to{$dir}/$id.jsonl";
+                        die "$id is already there\n" if -e $p;
+                        put_text($p, $localize->($text, $r, $id), $e->{t});
+                        $ids->{$id} = $files->{"$to{$dir}/$id.jsonl"} = $p;
+                        $as->{$r} = $id;
+                        if (@family) { $st->{root}{$id} = $root; $n{both}++ } else { $st->{root}{$id} = $root if $root ne $id; $n{new}++ }
+                    }
+                }
+                $seen->{ $e->{p} } = $e->{b};
+                1;
+            } or do { chomp(my $x = chars($@)); push @problems, $x };
+        }
+        for my $e (@{ $ix->{files} }) {
+            my ($dir, $rest) = $e->{p} =~ m{\A([^/]+)/(.+)\z} or next;
+            next if $rest =~ /\A$UUID\.jsonl\z/ || !defined $to{$dir} || ($seen->{ $e->{p} } // '') eq $e->{b};
+            eval {
+                my ($k, $r, $id) = ("$to{$dir}/$rest");
+                if ($rest =~ m{\A($UUID)/(.+)\z}) {    # subagents and saved results of one conversation
+                    ($r, $id) = ($1, $as->{$1} // $1);
+                    my $home = $ids->{$id} or return 1;    # that conversation isn't here, or was deleted here
+                    $k = chars(substr dirname($home), length "$CLAUDE/projects/") . "/$id/$2";
+                }
+                my $p = "$CLAUDE/projects/" . bytes($k);
+                if (!-e $p) {
+                    if (!$st->{known}{$k}) {
+                        my $d = $fetch->($e);
+                        $d = $localize->($d, $r // '-', $id // '-') if $k =~ /\.jsonl$/;
+                        put_text($p, $d, $e->{t});
+                        $files->{$k} = $p;
+                        remember_version($st, $k, grep { /\A[0-9a-f]{64}\z/ } @{ $e->{was} || [] }) if $k !~ /\.jsonl$/;
+                        $n{notes}++ if !defined $r;
+                    }
+                }
+                elsif ($k =~ /\.jsonl$/) {
+                    my ($mine, $d) = (slurp($p), $fetch->($e));
+                    my ($m, $t) = (message_ids($mine), message_ids($d));
+                    $extend->($p, $mine, $d, $r // '-', $id // '-', $e) if @$t > @$m && starts_with($t, $m);
+                }
+                else {
+                    my @s = stat $p;
+                    my $mine = slurp($p);
+                    my $h = sha256_hex($mine);
+                    remember_version($st, $k, $h);
+                    if (!grep { $_ eq $e->{h} } @{ $st->{versions}{$k} }) {
+                        my $d = $fetch->($e);
+                        my $newer = grep { $_ eq $h } @{ $e->{was} || [] };    # they started from our version
+                        my $copy = "$WORK/sync-kept/" . strftime('%Y%m%d-%H%M%S', localtime) . '/' . bytes($k);
+                        make_path(dirname($copy));
+                        spew($copy, $newer ? $mine : $d);
+                        if ($newer) { put_text($p, $d, $e->{t}, \@s); remember_version($st, $k, (grep { /\A[0-9a-f]{64}\z/ } @{ $e->{was} }), $e->{h}); $n{notes}++ }
+                        else { remember_version($st, $k, $e->{h}, $h); push @both, "$k was changed on both computers. Yours stays; the one from $ix->{name} is saved as " . shown($copy) }
+                    }
+                }
+                $seen->{ $e->{p} } = $e->{b};
+                1;
+            } or do { chomp(my $x = chars($@)); push @problems, $x };
+        }
+
+        next unless $app;
+        for my $r (@{ $ix->{records} }) {
+            next if ref $r->{doc} ne 'HASH' || ($r->{doc}{cliSessionId} // '') !~ /\A$UUID\z/;
+            my $cwd = $conv->($r->{cwd} // '') // next;
+            my $id = $as->{ $r->{doc}{cliSessionId} } // $r->{doc}{cliSessionId};
+            next unless $ids->{$id};
+            my $new = localized_record($r->{doc}, $conv, $acct);
+            delete $new->{bridgeSessionIds};    # two computers must not answer the same Remote Control link
+            $new->{cliSessionId} = $id;
+            my $here = $recs->{ $r->{file} };
+            my $listed = grep { $_->[0]{doc}{cliSessionId} eq $id } values %$recs;
+            my ($file, $title) = ($r->{file}, $new->{title} // '(untitled)');
+            if ($here) {
+                my $old = $here->[0]{doc};
+                my $cleared = grep { !ref && ($as->{$_} // $_) eq $old->{cliSessionId} } @{ ref $new->{priorCliSessionIds} eq 'ARRAY' ? $new->{priorCliSessionIds} : [] };
+                my $same = $old->{cliSessionId} eq $id;
+                if ($same || $cleared) {
+                    my $changed;
+                    for my $copy (@$here) {
+                        my $doc = $copy->{doc};
+                        my $before = to_json($doc);
+                        if (($ahead{$id} || $cleared) && ($new->{lastActivityAt} // 0) >= ($doc->{lastActivityAt} // 0)) {
+                            for (@PROGRESS) { if (exists $new->{$_}) { $doc->{$_} = $new->{$_} } else { delete $doc->{$_} } }
+                        }
+                        for my $k (@CHOICES) {
+                            my ($a, $b) = ($r->{choice}{$k}, $st->{choice}{$file}{$k});
+                            next unless $same && $a && exists $new->{$k} && $a->{t} > $b->{t} && $a->{v} ne $b->{v};
+                            $doc->{$k} = $new->{$k};
+                        }
+                        next if to_json($doc) eq $before;
+                        spew($copy->{path}, to_json($doc));
+                        $changed = 1;
+                    }
+                    if ($same) { for my $k (@CHOICES) { my ($a, $b) = ($r->{choice}{$k}, $st->{choice}{$file}{$k}); $st->{choice}{$file}{$k} = { %$a } if $a && $a->{t} > $b->{t} } }
+                    $n{updated}++ if $changed;
+                    next;
+                }
+                next if $listed || grep { !ref && $_ eq $id } @{ ref $old->{priorCliSessionIds} eq 'ARRAY' ? $old->{priorCliSessionIds} : [] };
+                push @both, "\"$title\" was continued on both computers. Both are in your list; the other one is \"$title (from $ix->{name})\"";
+                $file = 'local_' . name_uuid('record', $id) . '.json';
+                @$new{qw(sessionId title)} = ($file =~ s/\.json\z//r, "$title (from $ix->{name})");
+                next if $recs->{$file};
+            }
+            elsif ($listed) { next }
+            next if $st->{known}{$file};    # deleted here
+            next unless key($ids->{$id}, $win) eq key("$CLAUDE/projects/" . enc($cwd) . "/$id.jsonl", $win);    # the app wouldn't find it
+            my $d = "$app/claude-code-sessions/" . ($acct ? "$acct->[0]/$acct->[1]" : "$r->{account}/$r->{org}");
+            make_path($d);
+            spew("$d/$file", to_json($new));
+            $recs->{$file} = [{ path => "$d/$file", doc => $new }];
+            $st->{choice}{$file} = { map { $_ => { v => plain($new->{$_}), t => $file eq $r->{file} && $r->{choice}{$_} ? $r->{choice}{$_}{t} : 0 } } @CHOICES };
+            say_("  + $new->{title}");
+        }
+    }
+    my @got = (($n{new} ? plural($n{new}, 'new conversation') : ()), ($n{continued} ? "$n{continued} continued" : ()), ($n{both} ? "$n{both} kept as a second copy" : ()),
+        ($n{notes} ? plural($n{notes}, 'notes file') : ()), ($n{updated} ? plural($n{updated}, 'app session') . ' updated' : ()));
+    say_("Received:  ", @got ? join(', ', @got) : 'nothing new');
+    say_("  $_") for @both;
+    say_("  SKIPPED $_ (from $nowhere{$_}): this computer has no folder for it yet. Set one with --map.") for sort keys %nowhere;
+    my %once;
+    say_("  ! $_") for grep { !$once{$_}++ } @problems;
+}
+
+# ---------------------------------------------------------------- sync: commands
+sub launcher_path { my $n = shift; return "$WORK/$n." . ($OS eq 'windows' ? 'cmd' : $OS eq 'macos' ? 'command' : 'sh') }
+
+sub load_sync {
+    my $c = -f $CONF ? eval { from_json(slurp($CONF)) } : undef;
+    stop("Sync isn't set up on this computer yet. Run  /sessionferry:sync  in Claude Code.") unless ref $c eq 'HASH' && $c->{folder} && $c->{id};
+    @opt{qw(account retention no-app)} = @$c{qw(account retention no_app)};
+    $opt{project} = [map { bytes($_) } @{ $c->{project} }];
+    $opt{'app-dir'} = bytes($c->{app_dir}) if $c->{app_dir};
+    $CLAUDE = bytes($c->{claude_dir}) if $c->{claude_dir};
+    return $c;
+}
+
+sub run_sync_setup {
+    my $c = -f $CONF ? eval { from_json(slurp($CONF)) } || {} : {};
+    my $folder = defined $opt{folder} ? canon(chars($opt{folder}), $OS eq 'windows') : $c->{folder} // stop("Which shared folder? Use --folder PATH");
+    stop("--folder needs a full path") unless $folder =~ m{^(?:/|[A-Za-z]:[\\/]|\\\\)};
+    stop("That folder doesn't exist: $folder") unless -d phys(bytes($folder));
+    stop("Choose a folder outside Claude's own: $folder") if under($folder, chars($CLAUDE), $OS eq 'windows');
+    stop("openssl wasn't found. It comes with macOS and Git for Windows; on Linux, install the openssl package.") if system('openssl version >/dev/null 2>&1');
+    my %m = map { $_->[0] => $_ } @{ $c->{map} || [] };
+    for my $x (map { chars($_) } @{ $opt{map} }) {
+        my ($o, $n) = split /=/, $x, 2;
+        my $full = qr{^(?:[A-Za-z]:[\\/]?|/|\\\\).};
+        stop("--map needs OTHER=HERE with two full folder paths, not: $x") unless defined $n && $o =~ $full && $n =~ $full;
+        $m{$o} = [$o, $n];
+        $c->{map_changed} = 1;
+    }
+    my $moved = defined $c->{folder} && $c->{folder} ne $folder;
+    require Sys::Hostname;
+    my $name = chars(Sys::Hostname::hostname() // $OS);
+    $name =~ s/\..*//s;
+    umask 077;
+    make_path($WORK);
+    spew($CONF, pretty({ folder => $folder, id => $c->{id} // random_hex(8), name => $c->{name} // $name, map => [map { $m{$_} } sort keys %m],
+        project => @{ $opt{project} } ? [map { chars($_) } @{ $opt{project} }] : $c->{project} || [], account => $opt{account} // $c->{account},
+        retention => $opt{retention} && ($c->{retention} // 1) ? 1 : 0, no_app => $opt{'no-app'} || $c->{no_app} ? 1 : 0,
+        claude_dir => $opt{'claude-dir'} ? chars($CLAUDE) : $c->{claude_dir}, app_dir => $opt{'app-dir'} ? chars(phys($opt{'app-dir'})) : $c->{app_dir} }));
+    unlink $KEYFILE, $STATE if $moved;
+    my $go = write_launcher('sync-sessions', 'sync --wait');
+    say_("Sync is set up on this computer.");
+    say_("  Shared folder:  $folder");
+    say_("  Only projects:  $_") for map { chars($_) } @{ $opt{project} };
+    say_("\nTo sync, on each computer:");
+    say_("  1. Quit the Claude app completely.");
+    say_($OS eq 'linux' ? "  2. Run:  bash \"" . chars($go) . '"' : "  2. Double-click:  " . shown($go));
+    say_("  3. When it says Done, open the Claude app.");
+    say_("\nThe first time, it asks for a passphrase. Type it in that window, never in a Claude chat.") unless -f $KEYFILE;
+}
+
+sub run_sync {
+    my $c = load_sync();
+    umask 077;    # conversations are private
+    open my $lock, '>', "$WORK/sync.lock" or stop("Couldn't write to ", chars($WORK), ": $!");
+    flock $lock, LOCK_EX | LOCK_NB or stop("A sync is already running.");
+    open_vault($c);
+    my $st = -f $STATE ? eval { from_json(slurp($STATE)) } : {};
+    stop("Couldn't read ", shown($STATE), ". Delete it to start sync afresh.") unless ref $st eq 'HASH';
+    my $ok = eval {
+        if ($opt{'send-only'}) {
+            sync_send($c, $st);
+            for my $ix (others($c)) {
+                my $n = grep { $_->{p} =~ m{\A[^/]+/$UUID\.jsonl\z} && ($st->{seen}{ $ix->{id} }{ $_->{p} } // '') ne $_->{b} } @{ $ix->{files} };
+                say_("Waiting:   ", plural($n, 'changed conversation'), " from $ix->{name}") if $n;
+            }
+        }
+        else {
+            if (app_running()) {
+                stop("The Claude app is still open. Quit it completely, then run this again.") unless $opt{wait};
+                say_("Quit the Claude app to continue. Waiting...");
+                my $n = 0;
+                while (app_running()) { stop("The Claude app is still open, so nothing was synced.") if ++$n > 300; sleep 2 }
+                sleep 2;    # let it write its last files
+            }
+            my @from = others($c);
+            if (@from) { protect_history() if $opt{retention}; sync_receive($c, $st, @from) }
+            else { say_("Received:  nothing yet. No other computer has synced to this folder.") }
+            spew($STATE, to_json($st));
+            sync_send($c, $st);
+        }
+        1;
+    };
+    my $err = $@;
+    spew($STATE, to_json($st));
+    stop($err) unless $ok;
+    say_($opt{'send-only'} ? "\nDone. To bring in changes from your other computers, quit the Claude app and open  " . shown(launcher_path('sync-sessions'))
+        : "\nDone. Let the cloud drive finish before you sync the other computer. You can open the Claude app now.");
+}
+
+# ---------------------------------------------------------------- main
+my %run = (scan => sub { show_inventory(inventory()) }, export => \&run_export, plan => \&run_plan, finish => \&run_finish,
+    'sync-setup' => \&run_sync_setup, sync => \&run_sync,
+    version => sub { say_("sessionferry $VERSION") });
+if (my $r = $run{$cmd}) { eval { $r->(); 1 } or stop($@) }
+else { say_("Usage: sessionferry.pl scan | export | plan | finish | sync-setup | sync   (see README.md)"); exit($cmd eq 'help' ? 0 : 2) }
