@@ -29,7 +29,7 @@ use IO::Uncompress::Gunzip qw(gunzip);
 use JSON::PP ();
 use POSIX qw(strftime);
 
-our $VERSION = '0.5.0';
+our $VERSION = '0.6.0';
 my $FORMAT    = 1;
 my $KEEP_DAYS = 3650;
 my $UUID      = qr/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/;
@@ -55,7 +55,7 @@ my %opt = (map => [], project => [], retention => 1, code => 1);
 my $cmd = shift @ARGV // 'help';
 GetOptionsFromArray(\@ARGV, \%opt,
     'out=s', 'bundle=s', 'plan=s', 'account=s', 'claude-dir=s', 'app-dir=s',
-    'map=s@', 'project=s@', 'retention!', 'no-app', 'with-code', 'code!', 'ignore-running', 'folder=s', 'repo=s', 'github', 'send-only', 'wait', 'progress', 'passphrase-stdin', 'no-open') or exit 2;
+    'map=s@', 'project=s@', 'retention!', 'no-app', 'with-code', 'code!', 'ignore-running', 'folder=s', 'repo=s', 'github', 'send-only', 'wait', 'progress', 'passphrase-stdin', 'no-open', 'unlock') or exit 2;
 
 my $CLAUDE = phys($opt{'claude-dir'} || $ENV{CLAUDE_CONFIG_DIR} || "$HOME/.claude");
 
@@ -216,6 +216,11 @@ sub inventory {
         @projects = grep { $keep->($_->{cwd}) } @projects;
         @records  = grep { $keep->($_->{cwd}) } @records;
     }
+    if (my @leave = @{ $opt{leave} || [] }) {    # folders that stay on this computer
+        my $gone = sub { my $c = shift; return defined $c && grep { under($c, $_, $win) } @leave };
+        @projects = grep { !$gone->($_->{cwd}) } @projects;
+        @records  = grep { !$gone->($_->{cwd}) } @records;
+    }
     return { app => $app, projects => \@projects, records => \@records };
 }
 
@@ -273,7 +278,8 @@ sub code_roots {    # project folders to pack; one inside another is packed once
     my $inv = shift;
     my $win = $OS eq 'windows';
     my (@in, @not);
-    for my $c (sort { length $a <=> length $b } grep { defined } map { $_->{cwd} } @{ $inv->{projects} }) {
+    for my $c (sort { length $a <=> length $b } grep { defined } (map { $_->{cwd} } @{ $inv->{projects} }), @{ $opt{extra} || [] }) {
+        next if grep { under($c, $_, $win) } @{ $opt{leave} || [] };
         next if !-d phys(bytes($c)) || grep { under($c, $_, $win) } @in;
         if ($c eq '/' || under($NATIVE_HOME, $c, $win) || under($c, "$NATIVE_HOME/.claude", $win)) { push @not, $c }
         else { push @in, $c }
@@ -1182,11 +1188,46 @@ sub put_text {    # replace a file only if nothing else changed it since it was 
     utime $time, $time, $p if $time;
 }
 
+sub left_out { my $p = shift; return scalar grep { under($p, $_, $OS eq 'windows') } @{ $opt{leave} || [] } }
+sub everything_here { local @opt{qw(project leave)} = ([], []); return inventory() }
+
+sub places {    # where another computer's folders are on this one
+    my ($c, $inv, $ix) = @_;
+    my ($win, $remote_win) = ($OS eq 'windows', $ix->{os} eq 'windows');
+    # The other computer's own choices also work in reverse, for folders this computer really has.
+    my @have = ((grep { defined } map { $_->{cwd} } @{ $inv->{projects} }), @{ $opt{extra} || [] });
+    my @back = grep { my $o = $_->[1]; grep { under($_, $o, $win) } @have } map { [$_->[1], $_->[0]] } @{ $ix->{maps} || [] };
+    my %own = map { key($_->[0], $remote_win) => 1 } @{ $c->{map} };
+    local $opt{map} = [@{ $c->{map} }, grep { !$own{ key($_->[0], $remote_win) } } @back];
+    return build_plan($ix);
+}
+
+sub top_folders {    # another computer's folders, without those inside another
+    my $ix = shift;
+    my $win = $ix->{os} eq 'windows';
+    my @r;
+    for my $p (sort { length $a <=> length $b || $a cmp $b } grep { defined && $_ ne '@claude' } (map { $_->{root} } @{ ref $ix->{sources} ? $ix->{sources}{units} : [] }), map { $_->{cwd} } @{ $ix->{projects} }) {
+        push @r, $p unless under($ix->{home}, $p, $win) || grep { under($p, $_, $win) } @r;
+    }
+    return @r;
+}
+
+sub keep_syncing {    # a folder that arrived without a conversation is synced back from here too
+    my ($ix, $conv) = @_;
+    my ($in) = code_roots(everything_here());
+    my @new = grep { my $p = $_; defined $p && -d phys(bytes($p)) && !grep { under($p, $_, $OS eq 'windows') } @$in } map { $conv->($_) } top_folders($ix);
+    return if !@new;
+    push @{ $opt{extra} }, @new;
+    my $c = from_json(slurp($CONF));
+    $c->{extra} = $opt{extra};
+    spew($CONF, pretty($c));
+}
+
 sub sync_receive {
     my ($c, $st, @from) = @_;
     step('Bringing in your chats and code...');
     my ($files, $ids) = local_files();
-    my $inv = do { local $opt{project} = []; inventory() };
+    my $inv = everything_here();
     my $app = $opt{'no-app'} ? undef : $inv->{app};
     my $recs = local_records($app);
     notice_choices($st, $recs);
@@ -1198,13 +1239,10 @@ sub sync_receive {
 
     for my $ix (@from) {
         my $dev = $ix->{id};
-        my $remote_win = $ix->{os} eq 'windows';
-        # The other computer's own --map choices also work in reverse, for folders this computer really has.
-        my @back = grep { my $o = $_->[1]; grep { defined $_->{cwd} && under($_->{cwd}, $o, $win) } @{ $inv->{projects} } } map { [$_->[1], $_->[0]] } @{ $ix->{maps} || [] };
-        my %own = map { key($_->[0], $remote_win) => 1 } @{ $c->{map} };
-        local $opt{map} = [@{ $c->{map} }, grep { !$own{ key($_->[0], $remote_win) } } @back];
-        my $pl = build_plan($ix);
-        my $conv = $pl->{conv};
+        my $pl = places($c, $inv, $ix);
+        my $all = $pl->{conv};
+        my $conv = sub { my $p = $all->(shift); return defined $p && left_out($p) ? undef : $p };
+        @{ $pl->{go} } = grep { !defined $_->{new} || !left_out($_->{new}) } @{ $pl->{go} };
         my $acct = $app && choose_account($ix, "$app/claude-code-sessions");    # stops before anything is written
         my %to = map { $_->{dir} => $_->{to} } @{ $pl->{go} };
         $nowhere{ $_->{cwd} // $_->{dir} } = $ix->{name} for @{ $pl->{skip} };
@@ -1315,7 +1353,8 @@ sub sync_receive {
         }
 
         if ($code && $ix->{sources}) {
-            my $got = code_receive($c, $st, $ix, $conv);
+            my $got = code_receive($c, $st, $ix, $conv, $all);
+            keep_syncing($ix, $conv);
             $cn{$_} += $got->{n}{$_} for keys %{ $got->{n} };
             push @both, @{ $got->{say} };
             push @problems, @{ $got->{problems} };
@@ -1387,7 +1426,8 @@ sub sync_receive {
         say_("  Replaced and deleted files are saved in ", shown($_)) for @kept;
     }
     say_("  $_") for @both;
-    say_("  SKIPPED $_ (from $nowhere{$_}): this computer has no folder for it yet. Set one with --map.") for sort keys %nowhere;
+    my $how = $opt{progress} ? 'Choose one under Folders.' : 'Set one with --map.';
+    say_("  ! $_ (from $nowhere{$_}) has no place on this computer yet, so it was SKIPPED. $how") for sort keys %nowhere;
     my %once;
     say_("  ! $_") for grep { !$once{$_}++ } @problems;
 }
@@ -1423,7 +1463,7 @@ sub code_units {    # everything to sync here: { root, dir, files => [relative p
     my @u;
     for my $root (@$in) {
         my $dir = phys(bytes($root));
-        my $s = survey_code($dir, $WORK, $CLAUDE, $VAULT);
+        my $s = survey_code($dir, $WORK, $CLAUDE, $VAULT, map { phys(bytes($_)) } @{ $opt{leave} || [] });
         my @repo = sort { length $b <=> length $a } map { length $_ > length $dir ? substr($_, length($dir) + 1) : '' } @{ $s->{repos} };
         my %f;
         for my $p (@{ $s->{files} }) {
@@ -1461,7 +1501,10 @@ sub notice_code {    # compare with the last sync, so edits and deletions made s
         add_version($was, $k, $last->{$k}) if $last->{$k} && $last->{$k} ne $c->{h};
         $was->{$k} = [grep { $_ ne $c->{h} } @{ $was->{$k} }] if $was->{$k};
     }
-    for my $k (grep { !exists $now{$_} } keys %$last) { $gone->{$k} = [@{ delete $was->{$k} || [] }, $last->{$k}] }
+    for my $k (grep { !exists $now{$_} } keys %$last) {
+        next if -e "$u->{dir}/" . bytes($k);    # only left out of the sync, not deleted
+        $gone->{$k} = [@{ delete $was->{$k} || [] }, $last->{$k}];
+    }
     $st->{code}{ $u->{root} } = \%now;
     if ($u->{repo}) {
         $u->{git} = git_state($u->{dir});
@@ -1537,7 +1580,7 @@ sub code_send {    # returns what the list says about code; marks the packs it n
 sub safe_code_path { my $p = shift; return $p !~ m{\A/|//|/\z|[\\\0-\x1f]|\A\z} && !($OS eq 'windows' && $p =~ /[:*?"<>|]/) && !grep { /\A\.{1,2}\z/ } split m{/}, $p }
 
 sub code_receive {
-    my ($c, $st, $ix, $conv) = @_;
+    my ($c, $st, $ix, $conv, $all) = @_;
     my $code = $ix->{sources} or return;
     my (%n, @say, @problems, %nowhere);
     my %pack;
@@ -1591,7 +1634,7 @@ sub code_receive {
         my $mark = "code $u->{root}";
         next if ($st->{seen}{ $ix->{id} }{$mark} // '') eq $sum;
         my $root = $u->{root} eq '@claude' ? '@claude' : $conv->($u->{root});
-        if (!defined $root) { $nowhere{ $u->{root} } = 1; next }
+        if (!defined $root) { $nowhere{ $u->{root} } = 1 if !defined $all->($u->{root}); next }
         my $dir = $root eq '@claude' ? $CLAUDE : phys(bytes($root));
         my $win = $OS eq 'windows';
         if ($root ne '@claude' && (under($NATIVE_HOME, $root, $win) || under($dir, $CLAUDE, $win) || under($dir, $WORK, $win))) { push @problems, "$root can't hold code, so it was left alone"; next }
@@ -1704,6 +1747,7 @@ sub load_sync {
     ($REPO, $GH) = @$c{qw(repo gh)};
     @opt{qw(account retention no-app)} = @$c{qw(account retention no_app)};
     $opt{project} = [map { bytes($_) } @{ $c->{project} }];
+    @opt{qw(extra leave)} = map { [@{ $c->{$_} || [] }] } qw(extra leave);
     $opt{'app-dir'} = bytes($c->{app_dir}) if $c->{app_dir};
     $CLAUDE = bytes($c->{claude_dir}) if $c->{claude_dir};
     return $c;
@@ -1744,7 +1788,7 @@ sub run_sync_setup {
     make_path($WORK);
     if ($repo) { ($REPO, $GH) = ($repo, $gh); remove_tree($GIT, $SHARED) if $moved; repo_fetch() }    # find sign-in problems now, not later
     spew($CONF, pretty({ folder => $folder, repo => $repo, gh => $gh, id => $c->{id} // random_hex(8), name => $c->{name} // $name, map => [map { $m{$_} } sort keys %m],
-        project => @{ $opt{project} } ? [map { chars($_) } @{ $opt{project} }] : $c->{project} || [], account => $opt{account} // $c->{account},
+        project => @{ $opt{project} } ? [map { chars($_) } @{ $opt{project} }] : $c->{project} || [], extra => $c->{extra} || [], leave => $c->{leave} || [], account => $opt{account} // $c->{account},
         code => $opt{code} && ($c->{code} // 1) ? 1 : 0, retention => $opt{retention} && ($c->{retention} // 1) ? 1 : 0, no_app => $opt{'no-app'} || $c->{no_app} ? 1 : 0,
         claude_dir => $opt{'claude-dir'} ? chars($CLAUDE) : $c->{claude_dir}, app_dir => $opt{'app-dir'} ? chars(phys($opt{'app-dir'})) : $c->{app_dir} }));
     unlink $KEYFILE, $STATE if $moved;
@@ -1827,13 +1871,100 @@ sub run_check {    # what the window should show, as one line of JSON
     my $out = sub { say_('= ' . chars(to_json(shift))) };
     return $out->({ state => 'setup' }) if !-f $CONF;
     my $c = load_sync();
-    if (!-f $KEYFILE) {
+    if (!-f $KEYFILE && !$opt{unlock}) {
         my $v = $REPO ? repo_fetch() : -f phys(bytes($c->{folder})) . '/sessionferry-sync/vault.json';
         return $out->({ state => 'pass', first => $v ? 0 : 1 });
     }
     open_vault($c);
     my $st = -f $STATE ? eval { from_json(slurp($STATE)) } || {} : {};
-    $out->({ state => 'ready', sent => $st->{index} ? 1 : 0, others => [map { { name => $_->{name}, at => $_->{created}, fresh => ($st->{got}{ $_->{id} } // '') eq $_->{created} ? 0 : 1 } } others($c)] });
+    my @from = others($c);
+    $out->({ state => 'ready', sent => $st->{index} ? 1 : 0, others => [map { { name => $_->{name}, at => $_->{created}, fresh => ($st->{got}{ $_->{id} } // '') eq $_->{created} ? 0 : 1 } } @from], %{ folder_list($c, $st, @from) } });
+}
+
+sub listed_folders {    # also those left out, even inside a folder that syncs
+    my $inv = shift;
+    my $win = $OS eq 'windows';
+    my ($in, $not) = do { local $opt{leave} = []; code_roots($inv) };
+    push @$in, grep { my $l = $_; -d phys(bytes($l)) && !grep { key($l, $win) eq key($_, $win) } @$in } @{ $opt{leave} };
+    return ($in, $not);
+}
+
+sub folder_list {    # for the Folders screen
+    my ($c, $st, @from) = @_;
+    my $win = $OS eq 'windows';
+    my $inv = everything_here();
+    my ($in, $not) = listed_folders($inv);
+    my @only = @{ $c->{project} || [] };
+    my $chats = sub { my $r = shift; my $n = 0; $n += $_->{sessions} for grep { defined $_->{cwd} && under($_->{cwd}, $r, $win) } @{ $inv->{projects} }; return $n };
+    my @mine = map { my $p = $_; { path => $p, chats => $chats->($p), on => !left_out($p) && (!@only || grep { under($p, $_, $win) } @only, @{ $c->{extra} || [] }) ? 1 : 0 } } sort @$in;
+    my @theirs;
+    for my $ix (@from) {
+        my $conv = places($c, $inv, $ix)->{conv};
+        my $seen = $st->{seen}{ $ix->{id} } || {};
+        for my $p (top_folders($ix)) {
+            my $to = $conv->($p);
+            next if defined $to && (grep { under($to, $_, $win) } @$in) || $seen->{"code $p"};
+            push @theirs, { from => $ix->{name}, path => $p, defined $to ? (to => $to) : (), name => (split m{[\\/]}, $p)[-1] };
+        }
+    }
+    return { mine => \@mine, theirs => \@theirs, home => $NATIVE_HOME, bare => (grep { key($_, $win) eq key($NATIVE_HOME, $win) } @$not) && !@{ $c->{extra} || [] } ? 1 : 0, code => $c->{code} // 1 };
+}
+
+sub good_folder {    # undef, or why this can't be a synced folder
+    my $p = shift;
+    my $win = $OS eq 'windows';
+    return 'Choose a folder.' if ref $p || !defined $p || $p !~ m{^(?:/|[A-Za-z]:[\\/]|\\\\)} || $p =~ m{[\0-\x1f]|(?:^|[\\/])\.\.?(?:[\\/]|$)};
+    return 'That is the whole drive. Choose a folder in it.' if $p =~ m{^(?:/+|[A-Za-z]:[\\/]*)$};
+    return 'That is your whole home folder. Choose a project folder in it.' if under($NATIVE_HOME, $p, $win) || under($HOME, phys(bytes($p)), $win);
+    return "Claude's and SessionFerry's own folders can't be chosen." if grep { under(phys(bytes($p)), $_, $win) || under($_, phys(bytes($p)), $win) } $CLAUDE, $WORK, map { phys(bytes("$NATIVE_HOME/$_")) } qw(.claude sessionferry-files);
+    return undef;
+}
+
+sub change_folders {    # one choice on the Folders screen; undef, or what is wrong with it
+    my $q = shift;
+    my $win = $OS eq 'windows';
+    my $c = load_sync();
+    my ($op, $p) = ($q->{op} // '', $q->{path});
+    if ($op eq 'add') {
+        if (defined(my $why = good_folder($p))) { return $why }
+        return "That folder doesn't exist." if !-d phys(bytes($p));
+        $p = canon($p, $win);
+        @{ $c->{leave} } = grep { !under($p, $_, $win) } @{ $c->{leave} };
+        push @{ $c->{extra} }, $p unless grep { key($_, $win) eq key($p, $win) } @{ $c->{extra} };
+    }
+    elsif ($op eq 'switch') {
+        my ($in) = listed_folders(everything_here());
+        my ($r) = grep { !ref $p && $_ eq ($p // '') } @$in or return 'That folder is not in the list any more.';
+        @{ $c->{leave} } = grep { !under($r, $_, $win) } @{ $c->{leave} };
+        if (!$q->{on}) { push @{ $c->{leave} }, $r }
+        elsif (@{ $c->{project} } && !grep { under($r, $_, $win) } @{ $c->{project} }) { push @{ $c->{project} }, $r }
+    }
+    elsif ($op eq 'place') {
+        if (defined(my $why = good_folder($p))) { return $why }
+        my $o = $q->{other};
+        return 'Choose a folder.' if ref $o || ($o // '') !~ m{^(?:/|[A-Za-z]:[\\/]|\\\\).};
+        $p = canon($p, $win);
+        @{ $c->{map} } = ((grep { $_->[0] ne $o } @{ $c->{map} }), [$o, $p]);
+    }
+    else { return 'Unknown choice.' }
+    spew($CONF, pretty($c));
+    return undef;
+}
+
+sub look_in {    # the folders in a folder, to choose one
+    my $p = shift;
+    my $win = $OS eq 'windows';
+    $p = $NATIVE_HOME if ref $p || !defined $p;
+    if ($p eq '') { return { path => '', dirs => [map { { name => "$_:", path => "$_:\\" } } grep { -d "$_:/" } 'A' .. 'Z'] } if $win; $p = '/' }
+    my $sep = $win ? '\\' : '/';
+    my $disk = phys(bytes($p));
+    return { error => "That folder can't be opened." } unless $p =~ m{^(?:/|[A-Za-z]:[\\/]|\\\\)} && $p !~ m{[\0-\x1f]} && opendir(my $h, $disk);
+    my $base = $p =~ m{[\\/]$} ? $p : $p . $sep;
+    my @d = sort { lc $a cmp lc $b } map { chars($_) } grep { !/^[.\$]/ && $_ ne 'node_modules' && $_ ne 'sessionferry-files' && $_ ne 'System Volume Information' && -d "$disk/$_" } readdir $h;
+    closedir $h;
+    my $up = $p =~ m{^[A-Za-z]:[\\/]?$} ? '' : $p =~ m{^/$} ? undef : $p =~ m{^(.*[\\/])[^\\/]+[\\/]?$} ? $1 : undef;
+    $up =~ s{(?<=[^:\\/])[\\/]$}{} if defined $up;
+    return { path => $p, defined $up ? (up => $up) : (), more => @d > 500 ? 1 : 0, dirs => [map { { name => $_, path => "$base$_" } } splice @d, 0, 500] };
 }
 
 sub open_claude {
@@ -1885,7 +2016,7 @@ sub run_window {
 
     my $start = sub {
         my ($do, $pass) = @_;
-        my @a = { send => ['push'], get => ['pull'], setup => ['sync-setup', '--github'], check => ['check'] }->{$do};
+        my @a = { send => ['push'], get => ['pull'], setup => ['sync-setup', '--github'], check => ['check'], unlock => ['check', '--unlock'] }->{$do};
         push @{ $a[0] }, '--ignore-running' if $opt{'ignore-running'};
         pipe my $r, my $w or die "$!\n";
         my $pid = fork // die "$!\n";
@@ -1914,12 +2045,12 @@ sub run_window {
         return if !$over;
         $job->{running} = $job->{waiting} = 0;
         $job->{code} = $code ? 1 : 0;
-        ($info) = map { /^= (.*)/ ? eval { from_json(bytes($1)) } : () } @l if $job->{do} eq 'check';
+        ($info) = map { /^= (.*)/ ? eval { from_json(bytes($1)) } : () } @l if $job->{do} =~ /check|unlock/;
         my $all = join "\n", @l;
         $job->{error} = $all =~ /^STOPPED: (.*)/ms ? $1 : 'It stopped unexpectedly. Details are in ' . shown($log) if $code;
         $job->{lines} = [grep { /^(?:Received|Sent|  )/ && !/nothing new|nothing yet/ } @l];
         unlink $log if !$code;
-        if ($job->{do} ne 'check' && !$job->{cancelled}) { $job->{after} = 1 }
+        if ($job->{do} !~ /check|unlock/ && !$job->{cancelled}) { $job->{after} = 1 }
     };
     my $state = sub {
         $look->();
@@ -1928,6 +2059,7 @@ sub run_window {
             $start->('check');
             $job->{instead_of} = $shown;
         }
+        if ($job && !$job->{running} && delete $job->{redo}) { my $keep = $job->{instead_of}; $start->('check'); $job->{instead_of} = $keep if $keep }
         my $j = $job;
         if ($j && $j->{instead_of}) { $j->{running} ? ($j = { %{ $j->{instead_of} }, running => 1, stage => 'Finishing...', waiting => 0 }) : ($j = $job = $j->{instead_of}) }
         return { version => $VERSION, os => $OS, name => $name, info => $info, job => $j ? { map { $_ => $j->{$_} } grep { defined $j->{$_} } qw(do running waiting stage secs code error lines cancelled) } : undef };
@@ -1939,12 +2071,24 @@ sub run_window {
             $look->();
             return { busy => 1 } if $job && $job->{running};
             my $do = $q->{do} // '';
-            return { unknown => 1 } unless $do =~ /\A(?:send|get|setup|check)\z/;
+            return { unknown => 1 } unless $do =~ /\A(?:send|get|setup|check|unlock)\z/;
             $start->($do, !ref $q->{pass} && defined $q->{pass} && $q->{pass} !~ /[\r\n]/ ? $q->{pass} : undef);
             return { ok => 1 };
         },
         cancel => sub { $look->(); if ($job && $job->{running} && $job->{waiting}) { kill 'TERM', $job->{pid}; $job->{cancelled} = 1 } return { ok => 1 } },
         'close-claude' => sub { $look->(); system('osascript', '-e', 'quit app "Claude"') if $REAL && $OS eq 'macos' && $job && $job->{waiting}; return { ok => 1 } },
+        look => sub { return look_in(shift->{path}) },
+        folders => sub {
+            my $q = shift;
+            $look->();
+            my $busy = $job && $job->{running};
+            return { error => 'Wait until the sync has finished.' } if $busy && ($job->{do} !~ /check|unlock/);
+            return { error => 'Set up sync first.' } if !-f $CONF;
+            my $why = eval { change_folders($q) || '' } // "That couldn't be saved.";
+            return { error => $why } if $why ne '';
+            if ($busy) { $job->{redo} = 1 } else { $start->('check') }
+            return { ok => 1 };
+        },
         quit => sub { $look->(); $quit = 1 unless $job && $job->{running}; return { ok => 1 } },
     );
     my $answer = sub {
@@ -2086,6 +2230,9 @@ label { display: block; font-size: 14px; margin: 0 0 12px } input { font: inheri
 #bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: 0 0 12px } #bar i { display: block; width: 35%; height: 100%; background: var(--main); animation: go 1.6s ease-in-out infinite alternate } @keyframes go { to { transform: translateX(186%) } }
 @media (prefers-reduced-motion: reduce) { #bar i { animation: none; width: 100% } }
 ul { list-style: none; margin: 0 0 12px; padding: 0; font-size: 14px; color: var(--soft); overflow-wrap: anywhere; max-height: 220px; overflow-y: auto } li { padding: 2px 0 } #title { font-weight: 600 } .good { color: var(--good) }
+button.small { width: auto; min-height: 36px; padding: 4px 12px; margin: 0; font-size: 14px } button.link { border: 0; min-height: 36px; margin: 0; color: var(--main); text-decoration: underline }
+h2 { font-size: 15px; margin: 16px 0 6px } .row { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; overflow-wrap: anywhere } .row > :first-child { flex: none } .row .grow { flex: 1; min-width: 0 }
+.row input { width: 20px; height: 20px; margin: 0; accent-color: var(--main) } label.row { margin: 0; cursor: pointer } #at { overflow-wrap: anywhere } #dirs { max-height: 260px; overflow-y: auto; margin: 0 0 12px } #dirs button { border-width: 1px 0 0; border-radius: 0; text-align: left; min-height: 40px; margin: 0; font-size: 14px; overflow-wrap: anywhere }
 </style></head>
 <body><main>
 <h1>SessionFerry</h1><p class="soft" id="where"></p>
@@ -2094,13 +2241,18 @@ ul { list-style: none; margin: 0 0 12px; padding: 0; font-size: 14px; color: var
 <section id="result" hidden><p id="title" aria-live="polite"></p><ul id="lines"></ul></section>
 <form id="pass" hidden><p id="ask"></p><label>Passphrase<input type="password" id="p1" autocomplete="off"></label><label id="again">Type it again<input type="password" id="p2" autocomplete="off"></label><p class="bad" id="wrong" aria-live="polite"></p><button hidden></button></form>
 <section id="setup" hidden><p>Your chats, project folders and Claude's notes go to a <b>private</b> repository in your own GitHub account. Files like <b>.env</b> are included. Everything is encrypted on this computer first.</p><button class="main" id="set">Set up with GitHub</button></section>
-<section id="act" hidden><p class="soft" id="news"></p><button id="send">Send from this computer</button><button id="get">Get the latest here</button></section>
+<section id="act" hidden><p class="soft" id="news"></p><button id="send">Send from this computer</button><button id="get">Get the latest here</button><button class="link" id="folders">Folders</button></section>
+<section id="places" hidden><button class="small" id="back">Back</button>
+<div id="new" hidden><h2>From your other computers</h2><div id="theirs"></div></div>
+<h2>On this computer</h2><p class="soft">Ticked folders sync, with their chats. The others stay on this computer.</p><div id="mine"></div><p class="soft" id="bare" hidden>You've used Claude directly in your home folder. Those chats sync, but not its files. Add the project folders you want.</p>
+<p class="bad" id="oops" aria-live="polite"></p><button id="add">Add a folder</button></section>
+<section id="pick" hidden><h2 id="what"></h2><button class="main" id="make" hidden></button><p class="soft" id="at" aria-live="polite"></p><button class="small" id="up">Up one folder</button><div id="dirs"></div><p class="bad" id="hmm" aria-live="polite"></p><button id="use" class="main">Use this folder</button><button id="nope">Cancel</button></section>
 <section id="retry" hidden><button class="main" id="again2">Try again</button></section>
 </main>
 <script nonce="NONCE">
 const $ = id => document.getElementById(id), show = (id, on) => { $(id).hidden = !on };
 let token = location.hash.slice(1); if (token) { sessionStorage.t = token; history.replaceState(null, '', '/') } else token = sessionStorage.t || '';
-let info = {}, was = '', gone = 0;
+let info = {}, was = '', gone = 0, view = '', target = null, place = '', last = null, then = '';
 const api = async (path, body) => { const r = await fetch('/api/' + path, { method: 'POST', headers: { 'X-Token': token }, body: JSON.stringify(body || {}) }); if (!r.ok) throw new Error(r.status); return r.json() };
 const when = t => { const d = new Date(t), today = new Date().toDateString() === d.toDateString(); return (today ? 'today at ' : d.toLocaleDateString() + ' at ') + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) };
 const clock = s => s < 60 ? s + (s === 1 ? ' second' : ' seconds') : Math.floor(s / 60) + ' min ' + s % 60 + ' s';
@@ -2111,7 +2263,7 @@ function draw(s) {
   const j = s.job, busy = j && j.running, waiting = busy && j.waiting;
   show('busy', busy); show('bar', !waiting); show('time', busy && !waiting); show('quit', waiting);
   if (busy) {
-    $('stage').textContent = waiting ? 'Claude needs to close first' : j.stage || { send: 'Starting…', get: 'Starting…', setup: 'Talking to GitHub…', check: 'Checking…' }[j.do];
+    $('stage').textContent = waiting ? 'Claude needs to close first' : j.stage || { send: 'Starting…', get: 'Starting…', setup: 'Talking to GitHub…', check: 'Checking…', unlock: 'Checking…' }[j.do];
     $('time').textContent = clock(j.secs) + (j.do === 'send' || j.do === 'get' ? '. The first time can take several minutes.' : '');
     $('how').textContent = s.os === 'macos' ? 'Let Claude finish what it is working on first. Or quit it yourself with Cmd+Q.' : s.os === 'windows' ? 'Right-click the Claude icon near the clock and choose Quit. Closing its window is not enough. This continues by itself.' : 'Quit the Claude app completely. This continues by itself.';
     show('close', s.os === 'macos');
@@ -2121,23 +2273,59 @@ function draw(s) {
   if (done) { $('title').textContent = bad ? 'That didn\'t work' : j.do === 'send' ? 'Sent. You can switch computers now.' : 'You\'re up to date. Claude is opening.'; $('title').className = bad ? 'bad' : 'good'; list(bad ? [j.error] : j.lines.length ? j.lines : ['Nothing had changed.']) }
   const st = info.state, idle = !busy;
   show('retry', idle && !st); show('setup', idle && st === 'setup'); show('pass', idle && st === 'pass'); show('again', !!info.first); show('act', idle && (st === 'ready' || st === 'pass'));
+  if (then && idle) { if (!failed && st === 'ready') view = then; then = '' }
+  const quiet = busy && (j.do === 'check' || j.do === 'unlock');
+  if (view && (!busy || quiet)) { for (const x of ['busy', 'result', 'retry', 'setup', 'pass', 'act']) show(x, false); if (view === 'places') folders() }
+  show('places', view === 'places' && (!busy || quiet)); show('pick', view === 'pick' && (!busy || quiet));
+  const need = (info.theirs || []).filter(t => !t.to).length;
+  $('folders').textContent = st === 'pass' ? 'Check folders first' : need ? 'Folders: ' + need + (need > 1 ? ' need' : ' needs') + ' a place' : 'Folders';
   $('ask').textContent = info.first ? 'Choose a passphrase of at least 12 characters. You type it once on each computer. It can\'t be recovered, so keep it in your password manager.' : 'Type the passphrase you chose on your other computer.';
   const o = info.others || [], fresh = o.filter(x => x.fresh);
   show('get', !info.first); $('get').className = fresh.length || st === 'pass' && !info.first ? 'main' : ''; $('send').className = $('get').className ? '' : 'main';
   $('news').textContent = o.length ? o.map(x => x.name + ' last synced ' + when(x.at) + (x.fresh ? '' : ', and you have it')).join('. ') + '.' : st === 'ready' && info.sent ? 'Now get it on your other computer.' : '';
 }
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e };
+const short = p => { const h = info.home || ''; return h && (p === h || p.startsWith(h + '/') || p.startsWith(h + '\\')) ? '~' + p.slice(h.length) : p };
+const go = v => { view = v; if (last) draw(last) };
+async function save(q) { $('oops').textContent = ''; let r = {}; try { r = await api('folders', q) } catch (e) { r = { error: 'That couldn\'t be saved.' } } return r.error || '' }
+function folders() {
+  const key = JSON.stringify([info.mine, info.theirs]); if (folders.was === key) return; folders.was = key;
+  $('mine').replaceChildren(...(info.mine || []).map(m => {
+    const row = el('label', '', 'row'), box = el('input'), text = el('span', '', 'grow'); box.type = 'checkbox'; box.checked = !!m.on;
+    text.append(el('span', short(m.path)), el('br'), el('span', m.chats ? m.chats + (m.chats === 1 ? ' chat' : ' chats') : 'no chats yet', 'soft'));
+    box.onchange = async () => { const e = await save({ op: 'switch', path: m.path, on: box.checked ? 1 : 0 }); if (e) { $('oops').textContent = e; box.checked = !box.checked } else { m.on = box.checked ? 1 : 0; folders.was = JSON.stringify([info.mine, info.theirs]) } };
+    row.append(box, text); return row }));
+  if (!(info.mine || []).length) $('mine').append(el('p', 'None yet.', 'soft'));
+  show('new', !!(info.theirs || []).length); show('bare', !!info.bare);
+  $('theirs').replaceChildren(...(info.theirs || []).map(t => {
+    const row = el('div', '', 'row'), text = el('span', '', 'grow'), b = el('button', t.to ? 'Change' : 'Choose', 'small' + (t.to ? '' : ' main'));
+    text.append(el('span', t.path + ' (' + t.from + ')'), el('br'), el('span', t.to ? 'Goes to ' + short(t.to) : 'Where should it go here?', t.to ? 'soft' : 'bad'));
+    b.setAttribute('aria-label', b.textContent + ' where ' + t.path + ' goes'); b.onclick = () => choose(t); row.append(text, b); return row }));
+}
+async function choose(t) { target = t; $('what').textContent = t ? 'Where should "' + t.name + '" go?' : 'Choose a folder to sync'; const sep = info.home.includes('\\') ? '\\' : '/'; show('make', !!t); if (t) { t.fresh = info.home + sep + t.name; $('make').textContent = 'Put it in ' + short(t.fresh) } go('pick'); await look(info.home) }
+async function look(p) {
+  $('hmm').textContent = ''; let r; try { r = await api('look', { path: p }) } catch (e) { r = { error: 'That folder can\'t be opened.' } }
+  if (r.error) return void ($('hmm').textContent = r.error);
+  place = r.path; $('at').textContent = r.path || 'This computer'; show('up', r.up !== undefined); $('up').onclick = () => look(r.up); show('use', r.path !== '' && r.path !== info.home); $('use').className = target ? '' : 'main';
+  $('dirs').replaceChildren(...r.dirs.map(d => { const b = el('button', d.name); b.onclick = () => look(d.path); return b })); $('dirs').scrollTop = 0;
+  if (r.more) $('hmm').textContent = 'Only the first 500 folders are shown.';
+}
+async function picked(p) { const e = await save(target ? { op: 'place', other: target.path, path: p } : { op: 'add', path: p }); if (e) $('hmm').textContent = e; else go('places') }
+$('folders').onclick = () => { if (info.state === 'pass') { then = 'places'; start('unlock') } else { if (last && last.job) last.job = null; go('places') } };
+$('back').onclick = () => go(''); $('add').onclick = () => choose(null); $('nope').onclick = () => go('places'); $('use').onclick = () => picked(place); $('make').onclick = () => picked(target.fresh);
 async function tick() {
-  try { const s = await api('state'); gone = 0; const now = JSON.stringify(s); if (now !== was) { was = now; draw(s) } }
-  catch (e) { if (++gone > 2) { for (const x of ['busy', 'pass', 'setup', 'act', 'retry']) show(x, false); show('result', true); $('title').className = ''; $('title').textContent = 'SessionFerry has closed'; list(['Open it again from its icon.']); was = '' } }
+  try { const s = await api('state'); gone = 0; const now = JSON.stringify(s); if (now !== was) { was = now; last = s; draw(s) } }
+  catch (e) { if (++gone > 2) { for (const x of ['busy', 'pass', 'setup', 'act', 'retry', 'places', 'pick']) show(x, false); show('result', true); $('title').className = ''; $('title').textContent = 'SessionFerry has closed'; list(['Open it again from its icon.']); was = '' } }
   setTimeout(tick, 1000);
 }
+function stopped(why) { then = ''; $('wrong').textContent = why; $('p1').focus() }
 async function start(what) {
   const body = { do: what }; $('wrong').textContent = '';
-  if (info.state === 'pass' && (what === 'send' || what === 'get')) {
+  if (info.state === 'pass' && what !== 'check') {
     const p = $('p1').value;
-    if (info.first && [...p].length < 12) return void ($('wrong').textContent = 'Use at least 12 characters.');
-    if (!p) { $('wrong').textContent = 'Type your passphrase first.'; return void $('p1').focus() }
-    if (info.first && p !== $('p2').value) return void ($('wrong').textContent = 'Those are different. Type it again.');
+    if (info.first && [...p].length < 12) return stopped('Use at least 12 characters.');
+    if (!p) return stopped('Type your passphrase first.')
+    if (info.first && p !== $('p2').value) return stopped('Those are different. Type it again.');
     body.pass = p; $('p1').value = $('p2').value = '';
   }
   try { await api('start', body) } catch (e) {}

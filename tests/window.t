@@ -38,6 +38,7 @@ sub run {
 }
 sub window {    # open it and wait until it has looked around
     my ($pc, @a) = @_;
+    unlink "$pc->{dir}/out";
     my $pid = fork // die;
     if (!$pid) { open STDOUT, '>', "$pc->{dir}/out"; open STDERR, '>&', \*STDOUT; open STDIN, '<', '/dev/null';
         @ENV{qw(SESSIONFERRY_OS SESSIONFERRY_HOME SESSIONFERRY_NATIVE_HOME PATH)} = ($pc->{os}, $pc->{dir}, $pc->{home}, "$pc->{dir}/bin:$ENV{PATH}"); delete $ENV{SESSIONFERRY_PASSPHRASE};
@@ -99,6 +100,40 @@ check 'waiting for Claude' => sub {
     my $s = settle($b, sub { $_[0]{waiting} }); ok($s->{job}{waiting}, 'waits while Claude is open'); ok(ask($b, 'start', { do => 'send' })->{busy}, 'one thing at a time');
     ask($b, 'cancel'); $s = settle($b); ok($s->{job}{cancelled}, 'can be cancelled'); ok(!-e chat($b), 'nothing changed');
     press($b, 'check'); ask($b, 'start', { do => 'get' }); settle($b, sub { $_[0]{waiting} }); unlink "$b->{dir}/open"; $s = settle($b); is($s->{job}{code}, 0, 'goes on by itself once Claude is closed') or diag explain $s;
+};
+
+check 'folders' => sub {
+    my $repo = git_repo(); my $a = computer($here, $repo); start($a); my $other = $here eq 'windows' ? 'macos' : $here;
+    my $native = sub { my $p = shift; if ($here eq 'windows') { chomp($p = `cygpath -w '$p'`) } return $p };
+    my $n0 = 3; my $talk = sub { my ($pc, $cwd) = @_; (my $e = $cwd) =~ s/[^A-Za-z0-9]/-/g; my $u = '3333333' . ++$n0 . '-1111-1111-1111-111111111111'; my $f = "$pc->{dir}/.claude/projects/$e/$u.jsonl"; put($f, encode_json({ type => 'user', uuid => $u, cwd => $cwd, sessionId => $u, message => { content => 'x' } }) . "\n"); return $f };
+    my ($far, $new) = ("$tmp/far/four", "$a->{dir}/never opened/five"); put("$far/f.txt", "four\n"); put("$new/f.txt", "five\n"); $talk->($a, $native->($far)); $talk->($a, $a->{home});
+    my $s = window($a); $s = press($a, 'unlock', $PASS); is($s->{info}{state}, 'ready', 'the passphrase opens the list') or diag explain $s;
+    is_deeply([map { $_->{path} } @{ $s->{info}{mine} }], [sort $a->{app}, $native->($far)], 'finds the folders'); ok($s->{info}{bare}, 'says that the home folder itself is not sent');
+    my $do = sub { my ($pc, %q) = @_; my $r = ask($pc, 'folders', \%q); my $s = settle($pc); return ($r->{error} // '', $s->{info}) };
+    like(($do->($a, op => 'add', path => $a->{home}))[0], qr/whole home folder/, 'not the home folder'); like(($do->($a, op => 'add', path => $native->("$a->{dir}/.claude/projects")))[0], qr/own folders/, "not Claude's"); like(($do->($a, op => 'add', path => $native->("$a->{dir}/nowhere")))[0], qr/doesn't exist/, 'not a missing one');
+    ok(($do->($a, op => 'add', path => $_))[0], 'nor ' . ($_ // 'nothing')) for '/', 'C:\\', 'relative', "$a->{home}$a->{s}..$a->{s}x", undef, [];
+    my ($e, $i) = $do->($a, op => 'add', path => $native->($new)); is($e, '', 'adds one Claude never opened'); is(scalar @{ $i->{mine} }, 3, 'and lists it'); ok(!$i->{bare}, 'and is quiet about home');
+    my $l = ask($a, 'look', {}); ok((grep { $_->{name} eq 'never opened' } @{ $l->{dirs} }), 'browses folders'); ok(!(grep { $_->{name} eq '.claude' } @{ $l->{dirs} }), 'not hidden ones'); $l = ask($a, 'look', { path => $l->{up} }); ok(@{ $l->{dirs} } > 0, 'and up'); ok(ask($a, 'look', { path => 'x' })->{error}, 'nothing odd');
+    press($a, 'send');
+
+    my $b = computer($other, $repo); window($b); $s = press($b, 'unlock', $PASS); my %t = map { $_->{path} => $_ } @{ $s->{info}{theirs} };
+    is(scalar(keys %t), 3, 'the second computer sees them') or diag explain $s; ok(!$t{ $native->($far) }{to}, 'one has no place'); is($t{ $a->{app} }{to}, $b->{app}, 'the others do');
+    ($e, $i) = $do->($b, op => 'place', other => $native->($far), path => "$b->{dir}/work/four"); is($e, '', 'gets one'); ($e, $i) = $do->($b, op => 'place', other => $a->{app}, path => "$b->{dir}/elsewhere/app"); is(scalar(grep { !$_->{to} } @{ $i->{theirs} }), 0, 'all have a place');
+    like(($do->($b, op => 'place', other => $a->{app}, path => $b->{home}))[0], qr/home folder/, 'not the home folder');
+    ask($b, 'quit'); waitpid $b->{pid}, 0; delete $b->{port}; window($b, '--ignore-running'); $s = press($b, 'get'); is($s->{job}{code}, 0, 'gets them') or diag explain $s;
+    is(get("$b->{dir}/work/four/f.txt"), "four\n", 'outside home'); is(get("$b->{dir}/elsewhere/app/a.txt"), "one\n", 'in the chosen place'); is(get("$b->{dir}/never opened/five/f.txt"), "five\n", 'the added one'); ok(!-e "$b->{dir}/code/app", 'no second copy'); is(scalar @{ $s->{info}{theirs} }, 0, 'nothing left to choose');
+    is(scalar @{ $s->{info}{mine} }, 3, 'and keeps syncing all three');
+
+    put("$b->{dir}/work/four/f.txt", "four, edited\n"); put("$b->{dir}/never opened/five/f.txt", "five, edited\n"); put("$b->{dir}/elsewhere/app/a.txt", "one, edited\n"); press($b, 'send');
+    ask($a, 'quit'); waitpid $a->{pid}, 0; delete $a->{port}; window($a, '--ignore-running'); $s = press($a, 'get');
+    is(get("$far/f.txt"), "four, edited\n", 'edits come back to the original place'); is(get("$new/f.txt"), "five, edited\n", 'here too'); is(get("$a->{dir}/code/app/a.txt"), "one, edited\n", 'and here'); ok(!-e "$a->{dir}/work" && !-e "$a->{dir}/elsewhere", 'nowhere else');
+
+    # Leaving a folder out must not look like deleting it, on either side.
+    ($e, $i) = $do->($a, op => 'switch', path => $a->{app}, on => 0); is($e, '', 'leaves one out'); ok((grep { $_->{path} eq $a->{app} && !$_->{on} } @{ $i->{mine} }), 'shown so');
+    put("$a->{dir}/code/app/a.txt", "private\n"); press($a, 'send'); press($b, 'get'); is(get("$b->{dir}/elsewhere/app/a.txt"), "one, edited\n", 'its changes are not sent, and nothing is deleted');
+    put("$b->{dir}/elsewhere/app/b.txt", "from b\n"); press($b, 'send'); $s = press($a, 'get'); ok(!-e "$a->{dir}/code/app/b.txt", 'nor brought in'); is(scalar(grep { /SKIPPED/ } @{ $s->{job}{lines} }), 0, 'without complaints');
+    ($e, $i) = $do->($a, op => 'add', path => $native->("$a->{dir}/code")); is_deeply([map { $_->{on} } grep { index($_->{path}, $native->("$a->{dir}/code")) == 0 } @{ $i->{mine} }], [1, 0], 'and stays in the list'); press($a, 'send'); $s = press($b, 'get'); is(get("$b->{dir}/elsewhere/app/a.txt"), "one, edited\n", 'even inside a folder that syncs');
+    $do->($a, op => 'switch', path => $a->{app}, on => 1); $s = press($a, 'get'); is(get("$a->{dir}/code/app/b.txt"), "from b\n", 'ticked again, it catches up'); is(get("$a->{dir}/code/app/a.txt"), "private\n", 'and the latest edit wins');
 };
 
 check 'not set up yet' => sub {
