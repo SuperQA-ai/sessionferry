@@ -29,7 +29,7 @@ use IO::Uncompress::Gunzip qw(gunzip);
 use JSON::PP ();
 use POSIX qw(strftime);
 
-our $VERSION = '0.6.3';
+our $VERSION = '0.6.4';
 my $FORMAT    = 1;
 my $KEEP_DAYS = 3650;
 my $UUID      = qr/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/;
@@ -1339,12 +1339,15 @@ sub sync_receive {
                     remember_version($st, $k, $h);
                     if (!grep { $_ eq $e->{h} } @{ $st->{versions}{$k} }) {
                         my $d = $fetch->($e);
-                        my $newer = grep { $_ eq $h } @{ $e->{was} || [] };    # they started from our version
+                        my $next = grep { $_ eq $h } @{ $e->{was} || [] };    # they started from our version
+                        # Changed on both, or never synced before: the latest edit wins. In the same second, both computers must pick the same one.
+                        my $newer = $next || $e->{t} > $s[9] || $e->{t} == $s[9] && $e->{h} gt $h;
                         my $copy = "$WORK/sync-kept/" . strftime('%Y%m%d-%H%M%S', localtime) . '/' . bytes($k);
                         make_path(dirname($copy));
                         spew($copy, $newer ? $mine : $d);
-                        if ($newer) { put_text($p, $d, $e->{t}, \@s); remember_version($st, $k, (grep { /\A[0-9a-f]{64}\z/ } @{ $e->{was} }), $e->{h}); $n{notes}++ }
-                        else { remember_version($st, $k, $e->{h}, $h); push @both, "$k was changed on both computers. Yours stays; the one from $ix->{name} is saved as " . shown($copy) }
+                        if ($newer) { put_text($p, $d, $e->{t}, \@s); remember_version($st, $k, (grep { /\A[0-9a-f]{64}\z/ } @{ $e->{was} || [] }), $h, $e->{h}); $n{notes}++ }
+                        else { remember_version($st, $k, $e->{h}, $h) }
+                        push @both, "$k was changed on both computers. The latest edit was used" . ($newer ? ", from $ix->{name}; yours is saved as " : "; the one from $ix->{name} is saved as ") . shown($copy) if !$next;
                     }
                 }
                 $seen->{ $e->{p} } = $e->{b};

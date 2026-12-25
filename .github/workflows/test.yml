@@ -1,5 +1,8 @@
 name: test
-on: [push, pull_request]
+on:
+  push:
+    paths-ignore: ['docs/**', '**.md']
+  pull_request:
 permissions:
   contents: read
 jobs:
@@ -7,14 +10,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         part: ['window.t', 'move.t', 'sync.t ^repo', 'sync.t "^(?!repo)"']
+        include:
+          # GitHub often has few Macs free, so one of them runs everything.
+          - os: macos-latest
+            part: all
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
+    env:
+      SESSIONFERRY_REAL_ICON: 1
     steps:
       - uses: actions/checkout@v4
-      - env:
-          SESSIONFERRY_REAL_ICON: 1
+      - if: matrix.part != 'all'
         run: PATH="/usr/bin:$PATH" perl tests/${{ matrix.part }}
+      - if: matrix.part == 'all'
+        run: |
+          export PATH="/usr/bin:$PATH"
+          perl tests/window.t > 1.log 2>&1 & a=$!
+          perl tests/move.t > 2.log 2>&1 & b=$!
+          perl tests/sync.t ^repo > 3.log 2>&1 & c=$!
+          perl tests/sync.t '^(?!repo)' > 4.log 2>&1 & d=$!
+          bad=0
+          for p in $a $b $c $d; do wait $p || bad=1; done
+          cat 1.log 2.log 3.log 4.log
+          exit $bad

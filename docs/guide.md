@@ -67,7 +67,7 @@ Not `node_modules`, `.venv` and other folders your tools recreate (run `npm inst
 **When both computers changed something**
 
 - **The same chat:** both versions are kept, and the second one is named after the computer it came from.
-- **The same file:** the latest edit is used. The other one is saved in `sessionferry-files/sync-kept`, like every file that sync replaces or deletes.
+- **The same file, or one of Claude's notes:** the latest edit is used. The other one is saved in `sessionferry-files/sync-kept`, like every file that sync replaces or deletes.
 - **Different commits in the same repository:** yours stay, and the others are there as `<computer>/<branch>`, ready to merge.
 - **Deleting a chat** on one computer doesn't delete it on the others, and it doesn't come back. Deleting a file does carry over.
 

@@ -122,6 +122,26 @@ check 'memory notes' => sub {
     $o = sync($b); unlike($o, qr/changed on both/, 'said once');
 };
 
+check 'memory notes, latest edit' => sub {
+    my $kept = sub { my $pc = shift; my $x = ''; File::Find::find({ no_chdir => 1, wanted => sub { $x .= get($_) if -f } }, "$pc->{dir}/sessionferry-files/sync-kept") if -d "$pc->{dir}/sessionferry-files/sync-kept"; return $x };
+    my $two = sub { my $drive = shared(); my ($a, $b) = map { computer($_, $drive) } qw(windows macos); start($a, $S1, 'One'); return ($a, $b, map { "$_->{pr}/" . enc($_->{app}) . '/memory/MEMORY.md' } $a, $b) };
+
+    my ($a, $b, $ma, $mb) = $two->();    # an old copy that came some other way, and never synced
+    put($mb, "one\n"); put($ma, "one\ntwo\n"); sync($a); my $o = sync($b);
+    is(get($mb), "one\ntwo\n", 'the later one replaces an old copy'); like($o, qr/changed on both computers.*yours is saved/s, 'says so'); is($kept->($b), "one\n", 'the old copy is saved');
+    $o = sync($a); is(get($ma), "one\ntwo\n", 'and it stays on the first computer'); unlike($o, qr/changed on both/, 'without asking again');
+    put($mb, "three\n"); sync($b); sync($a); is(get($ma), "three\n", 'later edits travel as usual');
+
+    put($mb, "from b\n"); put($ma, "from a, later\n"); sync($a); sync($b); sync($a);
+    is(get($_), "from a, later\n", 'changed on both: the later one everywhere') for $ma, $mb; like($kept->($b), qr/from b/, 'the other one is saved');
+
+    ($a, $b, $ma, $mb) = $two->();    # the older one is sent first
+    put($ma, "old\n"); put($mb, "new\n"); sync($a); sync($b); sync($a); is(get($_), "new\n", 'sent second: still the later one') for $ma, $mb;
+
+    ($a, $b, $ma, $mb) = $two->();
+    put($ma, "x\n"); put($mb, "y\n"); utime 1790000000, 1790000000, $ma, $mb; sync($a); sync($b); sync($a); is(get($ma), get($mb), 'the same second: both agree');
+};
+
 check 'folders outside home' => sub {
     my $drive = shared();
     my $a = computer('windows', $drive); my $b = computer('macos', $drive);
