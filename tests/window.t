@@ -8,7 +8,7 @@ my $tool = abs_path(dirname(__FILE__) . '/../plugins/sessionferry/scripts/sessio
 my $tmp  = tempdir(CLEANUP => 1);
 my $PASS = "made-up p\x{e4}ssphrase";
 my @open; my $n = 0;
-END { my $rc = $?; ask($_, 'cancel'), ask($_, 'quit') for grep { $_->{port} } @open; $? = $rc }
+END { my $rc = $?; local $SIG{PIPE} = 'IGNORE'; ask($_, 'cancel'), ask($_, 'quit') for grep { $_->{port} } @open; $? = $rc }
 sub check { my ($name, $code) = @_; subtest($name, $code) if !@ARGV || grep { $name =~ /$_/ } @ARGV }
 sub put { my ($p, $d) = @_; make_path(dirname($p)); open my $f, '>:raw', $p or die "$p: $!"; print $f $d; close $f }
 sub get { my $p = shift; open my $f, '<:raw', $p or return undef; local $/; <$f> }
@@ -109,6 +109,13 @@ check 'replacing an older window' => sub {    # one that takes a moment to close
     }
     close $srv; window($a); waitpid $pid, 0;
     my $w = decode_json(get($file) // '{}'); is($w->{port}, $a->{port}, 'the new window can still be found');
+};
+
+check 'after a restart' => sub {    # the computer went off with the window open, so its window.json is still there
+    my $a = computer($here, git_repo());
+    my $l = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1); my $gone = $l->sockport; close $l;
+    put("$a->{dir}/sessionferry-files/window.json", encode_json({ port => $gone, token => 'a' x 32 }));
+    window($a); isnt($a->{token}, 'a' x 32, 'a new one'); ok(ask($a, 'state')->{version}, 'and it answers');
 };
 
 check 'waiting for Claude' => sub {

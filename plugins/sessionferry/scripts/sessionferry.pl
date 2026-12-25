@@ -1991,7 +1991,9 @@ sub open_page {
 
 sub ask_window {    # talk to a window that is already open
     my ($w, $path) = @_;
+    local $SIG{PIPE} = 'IGNORE';    # on a Mac, a window that is long gone can still seem to accept the connection
     my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $w->{port}, Proto => 'tcp', Timeout => 2) or return;
+    return if !$s->connected;
     print {$s} "POST /api/$path HTTP/1.1\r\nHost: 127.0.0.1:$w->{port}\r\nX-Token: $w->{token}\r\nContent-Length: 2\r\n\r\n{}";
     my $got = '';
     while (IO::Select->new($s)->can_read(3) && sysread $s, my $x, 65536) { $got .= $x }
