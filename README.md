@@ -94,7 +94,7 @@ Run `/sessionferry:export` on the old one and `/sessionferry:import` on the new 
 
 SessionFerry is new, and it's **not made or supported by Anthropic**. It relies on how Claude stores sessions today, which isn't documented and could change in any update. It has synced a real Windows laptop with a real Mac. Linux has only been tested automatically so far. Keep your old computer until you've checked the new one.
 
-**More:** [Full guide](docs/guide.md) · [Encryption](docs/guide.md#keep-two-computers-in-sync) · [How it's tested](docs/guide.md#how-well-tested-is-it) · [Report a problem](https://github.com/SuperQA-ai/sessionferry/issues)
+**More:** [Full guide](docs/guide.md) · [Privacy](PRIVACY.md) · [Encryption](docs/guide.md#keep-two-computers-in-sync) · [How it's tested](docs/guide.md#how-well-tested-is-it) · [Report a problem](https://github.com/SuperQA-ai/sessionferry/issues)
 
 ## Similar tools
 
