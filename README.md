@@ -4,6 +4,8 @@
 
 <p align="center">Windows, macOS and Linux &nbsp;·&nbsp; Encrypted &nbsp;·&nbsp; Free and open source &nbsp;·&nbsp; Unofficial</p>
 
+<p align="center"><a href="https://superqa-ai.github.io/sessionferry/"><b>Website and demo</b></a></p>
+
 Claude Code keeps your chats on one computer. Copying `~/.claude` to another isn't enough: the desktop app keeps a separate record of every session, and everything is tied to your old folder paths, so the sidebar stays empty.
 
 SessionFerry brings over the chats **and** the code they belong to, and fixes the paths.
