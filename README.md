@@ -88,9 +88,9 @@ Not `node_modules`, `.venv` and other folders your tools recreate (run `npm inst
 - **Different commits in the same repository:** yours stay, and the others are there as `<computer>/<branch>`, ready to merge.
 - **Deleting a chat** on one computer doesn't delete it on the others, and it doesn't come back. Deleting a file does carry over.
 
-**Which folders:** every folder you've used Claude Code in, wherever it is. A folder in your home folder goes to the same place in the other computer's home folder. Under **Folders** in the window you can:
+**Which folders:** every folder you've used Claude Code in, wherever it is. A folder in your home folder goes to the same place in the other computer's home folder. They're at the top of the window. Click **Change** there to:
 
-- choose where a folder goes on this computer, for example `D:\work` to `~/work`, or `Documents\GitHub` to `~/code`. Folders outside your home folder wait until you choose. To choose before the first sync, click **Check folders first**.
+- choose where a folder goes on this computer, for example `D:\work` to `~/work`, or `Documents\GitHub` to `~/code`. Folders outside your home folder wait until you choose. To choose before the first sync, type your passphrase and click **Change**.
 - add folders Claude hasn't been used in
 - untick folders that should stay on this computer, with their chats. What you already sent stays on the other computers.
 

@@ -29,7 +29,7 @@ use IO::Uncompress::Gunzip qw(gunzip);
 use JSON::PP ();
 use POSIX qw(strftime);
 
-our $VERSION = '0.6.0';
+our $VERSION = '0.6.1';
 my $FORMAT    = 1;
 my $KEEP_DAYS = 3650;
 my $UUID      = qr/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/;
@@ -1426,7 +1426,7 @@ sub sync_receive {
         say_("  Replaced and deleted files are saved in ", shown($_)) for @kept;
     }
     say_("  $_") for @both;
-    my $how = $opt{progress} ? 'Choose one under Folders.' : 'Set one with --map.';
+    my $how = $opt{progress} ? 'Choose one in the list of folders.' : 'Set one with --map.';
     say_("  ! $_ (from $nowhere{$_}) has no place on this computer yet, so it was SKIPPED. $how") for sort keys %nowhere;
     my %once;
     say_("  ! $_") for grep { !$once{$_}++ } @problems;
@@ -1852,6 +1852,7 @@ sub run_sync {
         1;
     };
     my $err = $@;
+    $st->{sent_at} = time if $ok;
     spew($STATE, to_json($st));
     stop($err) unless $ok;
     say_($opt{'send-only'} ? "\nDone. To bring in changes from your other computers, quit the Claude app and open  " . shown(launcher_path('sync-sessions'))
@@ -1869,23 +1870,25 @@ sub step { say_('> ', @_) if $opt{progress} }
 
 sub run_check {    # what the window should show, as one line of JSON
     my $out = sub { say_('= ' . chars(to_json(shift))) };
-    return $out->({ state => 'setup' }) if !-f $CONF;
+    return $out->({ state => 'setup', %{ folder_list({}, {}) } }) if !-f $CONF;
     my $c = load_sync();
+    my $where = $c->{repo} // $c->{folder};
+    $where = join '/', grep { length } (split m{/}, $where)[1 .. 9] if $c->{repo} && index($where, 'https://') == 0;
     if (!-f $KEYFILE && !$opt{unlock}) {
         my $v = $REPO ? repo_fetch() : -f phys(bytes($c->{folder})) . '/sessionferry-sync/vault.json';
-        return $out->({ state => 'pass', first => $v ? 0 : 1 });
+        return $out->({ state => 'pass', first => $v ? 0 : 1, where => $where, %{ folder_list($c, {}) } });
     }
     open_vault($c);
     my $st = -f $STATE ? eval { from_json(slurp($STATE)) } || {} : {};
     my @from = others($c);
-    $out->({ state => 'ready', sent => $st->{index} ? 1 : 0, others => [map { { name => $_->{name}, at => $_->{created}, fresh => ($st->{got}{ $_->{id} } // '') eq $_->{created} ? 0 : 1 } } @from], %{ folder_list($c, $st, @from) } });
+    $out->({ state => 'ready', where => $where, $st->{index} ? (sent => $st->{sent_at} // (stat device_dir($c->{id}) . '/index')[9]) : (), others => [map { { name => $_->{name}, at => $_->{created}, fresh => ($st->{got}{ $_->{id} } // '') eq $_->{created} ? 0 : 1 } } @from], %{ folder_list($c, $st, @from) } });
 }
 
 sub listed_folders {    # also those left out, even inside a folder that syncs
     my $inv = shift;
     my $win = $OS eq 'windows';
     my ($in, $not) = do { local $opt{leave} = []; code_roots($inv) };
-    push @$in, grep { my $l = $_; -d phys(bytes($l)) && !grep { key($l, $win) eq key($_, $win) } @$in } @{ $opt{leave} };
+    push @$in, grep { my $l = $_; -d phys(bytes($l)) && !grep { key($l, $win) eq key($_, $win) } @$in } @{ $opt{leave} || [] };
     return ($in, $not);
 }
 
@@ -1979,7 +1982,7 @@ sub open_page {
     local $ENV{MSYS2_ARG_CONV_EXCL} = '*';
     if ($OS eq 'windows') {    # Edge comes with Windows and can show a page as a plain window
         my ($edge) = grep { -f } map { "$_/Microsoft/Edge/Application/msedge.exe" } map { phys($_) } grep { $_ } @ENV{'ProgramFiles(x86)', 'PROGRAMFILES'}, 'C:/Program Files (x86)', 'C:/Program Files';
-        my @go = $edge ? ($edge, "--app=$url", '--window-size=500,640', '--no-first-run') : ('rundll32.exe', 'url.dll,FileProtocolHandler', $url);
+        my @go = $edge ? ($edge, "--app=$url", '--window-size=500,800', '--no-first-run') : ('rundll32.exe', 'url.dll,FileProtocolHandler', $url);
         my $pid = fork // return;
         if (!$pid) { open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null'; exec @go or POSIX::_exit(1) }
     }
@@ -2223,7 +2226,8 @@ __DATA__
 * { box-sizing: border-box } [hidden] { display: none !important }
 body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; padding: 16px }
 main { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 24px }
-h1 { font-size: 20px; margin: 0 0 2px } p { margin: 0 0 12px } .soft { color: var(--soft); font-size: 14px } .bad { color: var(--bad) }
+h1 { font-size: 20px; margin: 0 0 2px } #card { background: var(--bg); border-radius: 12px; padding: 12px 14px; margin: 0 0 14px } .top { display: flex; align-items: center; justify-content: space-between; gap: 10px } #card h2, #card p { margin: 0 } #card ul { margin: 6px 0; color: var(--ink); max-height: 190px } #card li { display: flex; justify-content: space-between; gap: 12px } #card li span { color: var(--soft); flex: none } #card li.bad span { color: inherit }
+#send, #get { text-align: left; padding: 10px 14px } #send b, #get b { display: block } #send span, #get span { display: block; font-size: 13px; font-weight: 400 } #doing { overflow-wrap: anywhere; font-weight: 600; margin: 0 0 4px } p { margin: 0 0 12px } .soft { color: var(--soft); font-size: 14px } .bad { color: var(--bad) }
 button { font: inherit; width: 100%; min-height: 52px; margin: 0 0 10px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer }
 button.main { background: var(--main); color: var(--on); border-color: transparent; font-weight: 600 } button:focus-visible, input:focus-visible { outline: 3px solid var(--main); outline-offset: 2px }
 label { display: block; font-size: 14px; margin: 0 0 12px } input { font: inherit; width: 100%; padding: 10px 12px; margin-top: 4px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink) }
@@ -2235,14 +2239,15 @@ h2 { font-size: 15px; margin: 16px 0 6px } .row { display: flex; gap: 10px; alig
 .row input { width: 20px; height: 20px; margin: 0; accent-color: var(--main) } label.row { margin: 0; cursor: pointer } #at { overflow-wrap: anywhere } #dirs { max-height: 260px; overflow-y: auto; margin: 0 0 12px } #dirs button { border-width: 1px 0 0; border-radius: 0; text-align: left; min-height: 40px; margin: 0; font-size: 14px; overflow-wrap: anywhere }
 </style></head>
 <body><main>
-<h1>SessionFerry</h1><p class="soft" id="where"></p>
-<section id="busy" hidden><p id="stage"></p><div id="bar"><i></i></div><p class="soft" id="time"></p>
+<h1>SessionFerry</h1><p class="soft" id="about">Keeps your Claude Code chats and code the same on all your computers.</p>
+<section id="card" hidden><div class="top"><h2 id="cardname"></h2><button class="small" id="folders">Change</button></div><ul id="list"></ul><p class="soft" id="with"></p></section>
+<section id="busy" hidden><p id="doing"></p><p class="soft" id="stage"></p><div id="bar"><i></i></div><p class="soft" id="time"></p>
 <div id="quit" hidden><p id="how"></p><button id="close" class="main">Close Claude for me</button><button id="cancel">Cancel</button></div></section>
 <section id="result" hidden><p id="title" aria-live="polite"></p><ul id="lines"></ul></section>
 <form id="pass" hidden><p id="ask"></p><label>Passphrase<input type="password" id="p1" autocomplete="off"></label><label id="again">Type it again<input type="password" id="p2" autocomplete="off"></label><p class="bad" id="wrong" aria-live="polite"></p><button hidden></button></form>
-<section id="setup" hidden><p>Your chats, project folders and Claude's notes go to a <b>private</b> repository in your own GitHub account. Files like <b>.env</b> are included. Everything is encrypted on this computer first.</p><button class="main" id="set">Set up with GitHub</button></section>
-<section id="act" hidden><p class="soft" id="news"></p><button id="send">Send from this computer</button><button id="get">Get the latest here</button><button class="link" id="folders">Folders</button></section>
-<section id="places" hidden><button class="small" id="back">Back</button>
+<section id="setup" hidden><p>These folders and their chats will go through a <b>private</b> repository in your own GitHub account, encrypted on this computer first. Nothing is sent until you click Send.</p><button class="main" id="set">Set up with GitHub</button></section>
+<section id="act" hidden><button id="send"><b>Send from this computer</b><span id="sendwhat"></span></button><button id="get"><b>Get the latest here</b><span id="getwhat"></span></button><p class="soft" id="status"></p></section>
+<section id="places" hidden><button class="small" id="back">Back</button><p id="why">Choose what syncs and where it goes on this computer.</p>
 <div id="new" hidden><h2>From your other computers</h2><div id="theirs"></div></div>
 <h2>On this computer</h2><p class="soft">Ticked folders sync, with their chats. The others stay on this computer.</p><div id="mine"></div><p class="soft" id="bare" hidden>You've used Claude directly in your home folder. Those chats sync, but not its files. Add the project folders you want.</p>
 <p class="bad" id="oops" aria-live="polite"></p><button id="add">Add a folder</button></section>
@@ -2256,21 +2261,22 @@ let info = {}, was = '', gone = 0, view = '', target = null, place = '', last = 
 const api = async (path, body) => { const r = await fetch('/api/' + path, { method: 'POST', headers: { 'X-Token': token }, body: JSON.stringify(body || {}) }); if (!r.ok) throw new Error(r.status); return r.json() };
 const when = t => { const d = new Date(t), today = new Date().toDateString() === d.toDateString(); return (today ? 'today at ' : d.toLocaleDateString() + ' at ') + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) };
 const clock = s => s < 60 ? s + (s === 1 ? ' second' : ' seconds') : Math.floor(s / 60) + ' min ' + s % 60 + ' s';
-const list = lines => { $('lines').replaceChildren(...lines.map(t => { const li = document.createElement('li'); li.textContent = t.replace(/^(?:Sent|Received)( code)?: */, (m, code) => code ? 'Code: ' : 'Chats and notes: '); if (/^\s*!/.test(t)) li.className = 'bad'; return li })) };
+const list = lines => { $('lines').replaceChildren(...lines.map(t => { const li = document.createElement('li'); li.textContent = t.replace(/^(Sent|Received)( code)?: */, (m, way, code) => (way === 'Sent' ? 'Sent ' : 'Got ') + (code ? 'code: ' : 'chats and notes: ')); if (/^\s*!/.test(t)) li.className = 'bad'; return li })) };
 function draw(s) {
   if (s.info) info = s.info;
-  $('where').textContent = 'This computer: ' + s.name;
   const j = s.job, busy = j && j.running, waiting = busy && j.waiting;
   show('busy', busy); show('bar', !waiting); show('time', busy && !waiting); show('quit', waiting);
   if (busy) {
-    $('stage').textContent = waiting ? 'Claude needs to close first' : j.stage || { send: 'Starting…', get: 'Starting…', setup: 'Talking to GitHub…', check: 'Checking…', unlock: 'Checking…' }[j.do];
+    const to = (info.where || 'your private repository').replace(/\.git$/, '');
+    $('doing').textContent = waiting ? 'Claude needs to close first' : { send: 'Sending your chats and code to ' + to, get: 'Getting your chats and code from ' + to, setup: 'Setting up your private repository on GitHub', check: 'Checking what is new', unlock: 'Checking your passphrase' }[j.do];
+    $('stage').textContent = waiting ? 'It keeps its list of chats in memory, so new ones only show after it restarts.' : j.stage || 'Starting…';
     $('time').textContent = clock(j.secs) + (j.do === 'send' || j.do === 'get' ? '. The first time can take several minutes.' : '');
     $('how').textContent = s.os === 'macos' ? 'Let Claude finish what it is working on first. Or quit it yourself with Cmd+Q.' : s.os === 'windows' ? 'Right-click the Claude icon near the clock and choose Quit. Closing its window is not enough. This continues by itself.' : 'Quit the Claude app completely. This continues by itself.';
     show('close', s.os === 'macos');
   }
   const done = j && !busy, failed = done && j.code !== 0, bad = failed && !j.cancelled;
   show('result', done && (bad || j.do === 'send' || j.do === 'get') && !j.cancelled);
-  if (done) { $('title').textContent = bad ? 'That didn\'t work' : j.do === 'send' ? 'Sent. You can switch computers now.' : 'You\'re up to date. Claude is opening.'; $('title').className = bad ? 'bad' : 'good'; list(bad ? [j.error] : j.lines.length ? j.lines : ['Nothing had changed.']) }
+  if (done) { $('title').textContent = bad ? 'That didn\'t work' : j.do === 'send' ? 'Sent. Now click "Get the latest here" on your other computer.' : 'You\'re up to date. Claude is opening.'; $('title').className = bad ? 'bad' : 'good'; list(bad ? [j.error] : j.lines.length ? j.lines : ['Nothing had changed.']) }
   const st = info.state, idle = !busy;
   show('retry', idle && !st); show('setup', idle && st === 'setup'); show('pass', idle && st === 'pass'); show('again', !!info.first); show('act', idle && (st === 'ready' || st === 'pass'));
   if (then && idle) { if (!failed && st === 'ready') view = then; then = '' }
@@ -2278,11 +2284,20 @@ function draw(s) {
   if (view && (!busy || quiet)) { for (const x of ['busy', 'result', 'retry', 'setup', 'pass', 'act']) show(x, false); if (view === 'places') folders() }
   show('places', view === 'places' && (!busy || quiet)); show('pick', view === 'pick' && (!busy || quiet));
   const need = (info.theirs || []).filter(t => !t.to).length;
-  $('folders').textContent = st === 'pass' ? 'Check folders first' : need ? 'Folders: ' + need + (need > 1 ? ' need' : ' needs') + ' a place' : 'Folders';
+  $('folders').textContent = need ? 'Choose' : 'Change'; $('folders').className = need ? 'small main' : 'small';
   $('ask').textContent = info.first ? 'Choose a passphrase of at least 12 characters. You type it once on each computer. It can\'t be recovered, so keep it in your password manager.' : 'Type the passphrase you chose on your other computer.';
   const o = info.others || [], fresh = o.filter(x => x.fresh);
   show('get', !info.first); $('get').className = fresh.length || st === 'pass' && !info.first ? 'main' : ''; $('send').className = $('get').className ? '' : 'main';
-  $('news').textContent = o.length ? o.map(x => x.name + ' last synced ' + when(x.at) + (x.fresh ? '' : ', and you have it')).join('. ') + '.' : st === 'ready' && info.sent ? 'Now get it on your other computer.' : '';
+  $('status').textContent = [info.sent ? 'Last sent from this computer (' + s.name + ') ' + when(info.sent * 1000) + '.' : st === 'ready' ? 'Nothing sent from here yet.' : '', ...o.map(x => x.name + ' sent ' + when(x.at) + (x.fresh ? ': not here yet.' : ': you have it.')), st === 'ready' && !o.length ? 'No other computer has synced yet.' : ''].filter(Boolean).join(' ');
+  const on = (info.mine || []).filter(m => m.on), wait = (info.theirs || []);
+  $('sendwhat').textContent = 'Uploads the folders above and their chats, encrypted. Do this before you leave.';
+  $('getwhat').textContent = fresh.length ? 'Brings in what ' + fresh.map(x => x.name).join(' and ') + ' sent. Claude has to close for this.' : 'Brings in what your other computers sent. Claude has to close for this.';
+  $('cardname').textContent = 'Folders that sync';
+  $('list').replaceChildren(...on.map(m => { const li = el('li', short(m.path)); li.append(el('span', m.chats ? m.chats + (m.chats === 1 ? ' chat' : ' chats') : '')); return li }), ...wait.map(t => { const li = el('li', t.to ? short(t.to) : t.path, t.to ? '' : 'bad'); li.append(el('span', t.to ? 'arrives from ' + t.from : 'needs a place here')); return li }));
+  $('why').textContent = 'Choose what syncs and where it goes on this computer.' + (st === 'pass' && !info.first ? ' To see the folders from your other computers too, go back and type your passphrase first.' : '');
+  if (!on.length && !wait.length) $('list').append(el('li', st === 'pass' && !info.first ? 'None yet. They arrive from your other computer.' : 'None yet. Click Change to add one.'));
+  $('with').textContent = info.code === 0 ? 'Chats and notes only, without code.' : 'With every file in them, also uncommitted work and .env files, but not node_modules.';
+  show('card', !!info.mine && (!view || busy && !quiet) && !(busy && j.do === 'check' && !on.length)); show('folders', idle && st !== 'setup');
 }
 const el = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e };
 const short = p => { const h = info.home || ''; return h && (p === h || p.startsWith(h + '/') || p.startsWith(h + '\\')) ? '~' + p.slice(h.length) : p };
@@ -2311,7 +2326,7 @@ async function look(p) {
   if (r.more) $('hmm').textContent = 'Only the first 500 folders are shown.';
 }
 async function picked(p) { const e = await save(target ? { op: 'place', other: target.path, path: p } : { op: 'add', path: p }); if (e) $('hmm').textContent = e; else go('places') }
-$('folders').onclick = () => { if (info.state === 'pass') { then = 'places'; start('unlock') } else { if (last && last.job) last.job = null; go('places') } };
+$('folders').onclick = () => { if (info.state === 'pass' && $('p1').value) { then = 'places'; start('unlock') } else { if (last && last.job) last.job = null; go('places') } };
 $('back').onclick = () => go(''); $('add').onclick = () => choose(null); $('nope').onclick = () => go('places'); $('use').onclick = () => picked(place); $('make').onclick = () => picked(target.fresh);
 async function tick() {
   try { const s = await api('state'); gone = 0; const now = JSON.stringify(s); if (now !== was) { was = now; last = s; draw(s) } }
