@@ -2,7 +2,7 @@
 # Uses the window the way the page does, on imitated computers. Core Perl, git and openssl only.
 use strict; use warnings;
 use Cwd qw(abs_path); use File::Basename qw(dirname); use File::Find (); use File::Path qw(make_path); use File::Temp qw(tempdir);
-use IO::Socket::INET; use JSON::PP; use Test::More;
+use IO::Socket::INET; use JSON::PP; use POSIX (); use Test::More;
 
 my $tool = abs_path(dirname(__FILE__) . '/../plugins/sessionferry/scripts/sessionferry.pl');
 my $tmp  = tempdir(CLEANUP => 1);
@@ -91,6 +91,24 @@ check 'only the opened page can use it' => sub {
     my $idle = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $a->{port}); ok(ask($a, 'state'), 'a silent connection blocks nobody');
     my ($rc, $o) = run($a, 'window', '--no-open'); like($o, qr/:$a->{port}\/#$a->{token}/, 'opening it again shows the same window');
     ask($a, 'quit'); is(waitpid($a->{pid}, 0), $a->{pid}, 'closes'); ok(!-e "$a->{dir}/sessionferry-files/window.json", 'and cleans up');
+};
+
+check 'replacing an older window' => sub {    # one that takes a moment to close and then removes its own window.json
+    my $a = computer($here, git_repo()); my $file = "$a->{dir}/sessionferry-files/window.json";
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 5) or die "$!";
+    put($file, encode_json({ port => $srv->sockport, token => 'a' x 32 }));
+    my $pid = fork // die;
+    if (!$pid) {
+        while (my $s = $srv->accept) {
+            my $q = ''; while ($q !~ /\r\n\r\n\{\}/) { sysread $s, my $x, 4096 or last; $q .= $x }
+            my $b = $q =~ m{/api/quit} ? '{"ok":1}' : '{"version":"0.0.1"}';
+            syswrite $s, "HTTP/1.1 200 OK\r\nContent-Length: " . length($b) . "\r\n\r\n$b"; close $s;
+            if ($q =~ m{/api/quit}) { select undef, undef, undef, 1.5; unlink $file; last }
+        }
+        POSIX::_exit(0);
+    }
+    close $srv; window($a); waitpid $pid, 0;
+    my $w = decode_json(get($file) // '{}'); is($w->{port}, $a->{port}, 'the new window can still be found');
 };
 
 check 'waiting for Claude' => sub {

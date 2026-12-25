@@ -1426,7 +1426,7 @@ sub sync_receive {
         say_("  Replaced and deleted files are saved in ", shown($_)) for @kept;
     }
     say_("  $_") for @both;
-    my $how = $opt{progress} ? 'Choose one under Folders.' : 'Set one with --map.';
+    my $how = $opt{progress} ? 'Choose one under All folders.' : 'Set one with --map.';
     say_("  ! $_ (from $nowhere{$_}) has no place on this computer yet, so it was SKIPPED. $how") for sort keys %nowhere;
     my %once;
     say_("  ! $_") for grep { !$once{$_}++ } @problems;
@@ -2003,7 +2003,9 @@ sub run_window {
     if (my $w = -f $UI ? eval { from_json(slurp($UI)) } : undef) {
         my $s = ask_window($w, 'state');
         if ($s && ($s->{version} eq $VERSION || $s->{job} && $s->{job}{running})) { return open_page("http://127.0.0.1:$w->{port}/#$w->{token}") }
-        ask_window($w, 'quit') if $s;
+        if ($s && ask_window($w, 'quit')) {    # it removes its window.json when it closes, which must not hit the new one
+            for (1 .. 50) { last if !-f $UI; select undef, undef, undef, 0.1 }
+        }
     }
     my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp', Listen => 16) or stop("Couldn't open the window: $!");
     my ($port, $token) = ($srv->sockport, random_hex(16));
@@ -2230,7 +2232,7 @@ label { display: block; font-size: 14px; margin: 0 0 12px } input { font: inheri
 #bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: 0 0 12px } #bar i { display: block; width: 35%; height: 100%; background: var(--main); animation: go 1.6s ease-in-out infinite alternate } @keyframes go { to { transform: translateX(186%) } }
 @media (prefers-reduced-motion: reduce) { #bar i { animation: none; width: 100% } }
 ul { list-style: none; margin: 0 0 12px; padding: 0; font-size: 14px; color: var(--soft); overflow-wrap: anywhere; max-height: 220px; overflow-y: auto } li { padding: 2px 0 } #title { font-weight: 600 } .good { color: var(--good) }
-button.small { width: auto; min-height: 36px; padding: 4px 12px; margin: 0; font-size: 14px } button.link { border: 0; min-height: 36px; margin: 0; color: var(--main); text-decoration: underline }
+button.small { width: auto; min-height: 36px; padding: 4px 12px; margin: 0; font-size: 14px } button.link { border: 0; min-height: 32px; margin: 0; font-size: 13px; color: var(--main); text-decoration: underline } .row button.link { width: auto; padding: 0 } .path { display: block; font-size: 13px; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis } .path.bad { color: var(--bad); white-space: normal }
 h2 { font-size: 15px; margin: 16px 0 6px } .row { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; overflow-wrap: anywhere } .row > :first-child { flex: none } .row .grow { flex: 1; min-width: 0 }
 .row input { width: 20px; height: 20px; margin: 0; accent-color: var(--main) } label.row { margin: 0; cursor: pointer } #at { overflow-wrap: anywhere } #dirs { max-height: 260px; overflow-y: auto; margin: 0 0 12px } #dirs button { border-width: 1px 0 0; border-radius: 0; text-align: left; min-height: 40px; margin: 0; font-size: 14px; overflow-wrap: anywhere }
 </style></head>
@@ -2241,11 +2243,10 @@ h2 { font-size: 15px; margin: 16px 0 6px } .row { display: flex; gap: 10px; alig
 <section id="result" hidden><p id="title" aria-live="polite"></p><ul id="lines"></ul></section>
 <form id="pass" hidden><p id="ask"></p><label>Passphrase<input type="password" id="p1" autocomplete="off"></label><label id="again">Type it again<input type="password" id="p2" autocomplete="off"></label><p class="bad" id="wrong" aria-live="polite"></p><button hidden></button></form>
 <section id="setup" hidden><p>Your chats, project folders and Claude's notes go to a <b>private</b> repository in your own GitHub account. Files like <b>.env</b> are included. Everything is encrypted on this computer first.</p><button class="main" id="set">Set up with GitHub</button></section>
-<section id="act" hidden><p class="soft" id="news"></p><button id="folders">Folders</button><button id="send">Send from this computer</button><button id="get">Get the latest here</button></section>
+<section id="act" hidden><p class="soft" id="news"></p><button id="send">Send from this computer</button><button id="get">Get the latest here</button><button class="link" id="folders">All folders</button></section>
 <section id="places" hidden><button class="small" id="back">Back</button>
-<div id="new" hidden><h2>From your other computers</h2><div id="theirs"></div></div>
-<h2>On this computer</h2><p class="soft">Ticked folders sync, with their chats. The others stay on this computer.</p><div id="mine"></div><p class="soft" id="bare" hidden>You've used Claude directly in your home folder. Those chats sync, but not its files. Add the project folders you want.</p>
-<p class="bad" id="oops" aria-live="polite"></p><button id="add">Add a folder</button></section>
+<h2>All folders</h2><p class="soft">Ticked folders sync, with their chats.</p><div id="theirs"></div><div id="mine"></div><p class="soft" id="bare" hidden>You've used Claude directly in your home folder. Those chats sync, but not its files. Add the project folders you want.</p>
+<p class="bad" id="oops" aria-live="polite"></p><button class="link" id="add">Add a folder</button></section>
 <section id="pick" hidden><h2 id="what"></h2><button class="main" id="make" hidden></button><p class="soft" id="at" aria-live="polite"></p><button class="small" id="up">Up one folder</button><div id="dirs"></div><p class="bad" id="hmm" aria-live="polite"></p><button id="use" class="main">Use this folder</button><button id="nope">Cancel</button></section>
 <section id="retry" hidden><button class="main" id="again2">Try again</button></section>
 </main>
@@ -2278,7 +2279,7 @@ function draw(s) {
   if (view && (!busy || quiet)) { for (const x of ['busy', 'result', 'retry', 'setup', 'pass', 'act']) show(x, false); if (view === 'places') folders() }
   show('places', view === 'places' && (!busy || quiet)); show('pick', view === 'pick' && (!busy || quiet));
   const need = (info.theirs || []).filter(t => !t.to).length;
-  $('folders').textContent = st === 'pass' ? 'Check folders first' : need ? 'Folders: ' + need + (need > 1 ? ' need' : ' needs') + ' a place' : 'Folders';
+  $('folders').textContent = 'All folders' + (need ? ' (' + need + (need > 1 ? ' need' : ' needs') + ' a place)' : '');
   $('ask').textContent = info.first ? 'Choose a passphrase of at least 12 characters. You type it once on each computer. It can\'t be recovered, so keep it in your password manager.' : 'Type the passphrase you chose on your other computer.';
   const o = info.others || [], fresh = o.filter(x => x.fresh);
   show('get', !info.first); $('get').className = fresh.length || st === 'pass' && !info.first ? 'main' : ''; $('send').className = $('get').className ? '' : 'main';
@@ -2286,20 +2287,21 @@ function draw(s) {
 }
 const el = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e };
 const short = p => { const h = info.home || ''; return h && (p === h || p.startsWith(h + '/') || p.startsWith(h + '\\')) ? '~' + p.slice(h.length) : p };
+const name = p => p.split(/[\\/]/).filter(Boolean).pop() || p;
 const go = v => { view = v; if (last) draw(last) };
 async function save(q) { $('oops').textContent = ''; let r = {}; try { r = await api('folders', q) } catch (e) { r = { error: 'That couldn\'t be saved.' } } return r.error || '' }
 function folders() {
   const key = JSON.stringify([info.mine, info.theirs]); if (folders.was === key) return; folders.was = key;
   $('mine').replaceChildren(...(info.mine || []).map(m => {
     const row = el('label', '', 'row'), box = el('input'), text = el('span', '', 'grow'); box.type = 'checkbox'; box.checked = !!m.on;
-    text.append(el('span', short(m.path)), el('br'), el('span', m.chats ? m.chats + (m.chats === 1 ? ' chat' : ' chats') : 'no chats yet', 'soft'));
+    text.append(el('b', name(m.path)), el('span', short(m.path), 'path')); row.title = m.path;
     box.onchange = async () => { const e = await save({ op: 'switch', path: m.path, on: box.checked ? 1 : 0 }); if (e) { $('oops').textContent = e; box.checked = !box.checked } else { m.on = box.checked ? 1 : 0; folders.was = JSON.stringify([info.mine, info.theirs]) } };
     row.append(box, text); return row }));
   if (!(info.mine || []).length) $('mine').append(el('p', 'None yet.', 'soft'));
-  show('new', !!(info.theirs || []).length); show('bare', !!info.bare);
+  show('bare', !!info.bare);
   $('theirs').replaceChildren(...(info.theirs || []).map(t => {
-    const row = el('div', '', 'row'), text = el('span', '', 'grow'), b = el('button', t.to ? 'Change' : 'Choose', 'small' + (t.to ? '' : ' main'));
-    text.append(el('span', t.path + ' (' + t.from + ')'), el('br'), el('span', t.to ? 'Goes to ' + short(t.to) : 'Where should it go here?', t.to ? 'soft' : 'bad'));
+    const row = el('div', '', 'row'), text = el('span', '', 'grow'), b = el('button', t.to ? 'Change' : 'Choose', t.to ? 'link' : 'small main');
+    text.append(el('b', t.name), el('span', t.to ? 'New from ' + t.from : 'From ' + t.from + '. Where should it go?', t.to ? 'path' : 'path bad')); row.title = t.path + (t.to ? ' → ' + t.to : '');
     b.setAttribute('aria-label', b.textContent + ' where ' + t.path + ' goes'); b.onclick = () => choose(t); row.append(text, b); return row }));
 }
 async function choose(t) { target = t; $('what').textContent = t ? 'Where should "' + t.name + '" go?' : 'Choose a folder to sync'; const sep = info.home.includes('\\') ? '\\' : '/'; show('make', !!t); if (t) { t.fresh = info.home + sep + t.name; $('make').textContent = 'Put it in ' + short(t.fresh) } go('pick'); await look(info.home) }

@@ -38,7 +38,7 @@ If they'd rather click than type, `/sessionferry:open` gives them a window with 
    - they should finish the first computer before starting the second (with a shared folder, let the cloud drive finish uploading too)
    - receiving raises `cleanupPeriodDays` to 3650 in Claude's settings, because Claude Code deletes conversations older than 30 days by default. Add `--no-retention` to the setup if they don't want that.
 
-If a sync reports a folder as SKIPPED, they can choose its place under Folders in the window (`/sessionferry:open`). Or ask where that project is on this computer and run the setup again with `--map 'FOLDER ON THE OTHER COMPUTER=FOLDER HERE'`, in single quotes. If the sessions belong to a different account, let the user choose; never pick an `--account` value for them.
+If a sync reports a folder as SKIPPED, they can choose its place under All folders in the window (`/sessionferry:open`). Or ask where that project is on this computer and run the setup again with `--map 'FOLDER ON THE OTHER COMPUTER=FOLDER HERE'`, in single quotes. If the sessions belong to a different account, let the user choose; never pick an `--account` value for them.
 
 ## Their other computer, the first time
 
