@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SessionFerry: your Claude Code chats on every computer</title>
+<meta name="description" content="Send your Claude Code chats and code from one computer and carry on in the same chat on another. Windows, macOS and Linux. Encrypted, free and open source.">
+<link rel="canonical" href="https://superqa-ai.github.io/sessionferry/">
+<link rel="icon" href="icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="SessionFerry">
+<meta property="og:description" content="Your Claude Code chats and code, on every computer you use.">
+<meta property="og:url" content="https://superqa-ai.github.io/sessionferry/">
+<meta property="og:image" content="https://superqa-ai.github.io/sessionferry/hero.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+:root { color-scheme: light dark; --bg: #fff; --alt: #f5f5f9; --ink: #0d0e1c; --soft: #5a5b78; --line: #0d0e1c1f; --pink: #e0064b; --link: #e0064b; --good: #0b7a4b; --card: #fff }
+@media (prefers-color-scheme: dark) { :root { --bg: #0c0c14; --alt: #13141f; --ink: #f2f2f7; --soft: #a9a9bf; --line: #ffffff24; --link: #ff4d88; --good: #4fd39a; --card: #13141f } }
+* { box-sizing: border-box } [hidden] { display: none !important }
+html { scroll-behavior: smooth; scroll-padding-top: 24px }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 system-ui, sans-serif }
+.in { max-width: 1080px; margin: 0 auto; padding: 0 24px }
+a { color: var(--link) } :focus-visible { outline: 3px solid #ff4d88; outline-offset: 3px; border-radius: 6px }
+h1, h2 { line-height: 1.12; letter-spacing: -0.02em; text-wrap: balance; margin: 0 } h2 { font-size: clamp(26px, 3.6vw, 36px) } p { margin: 0 }
+.lead { color: var(--soft); max-width: 60ch; margin-top: 12px }
+code { font: 0.92em ui-monospace, Consolas, monospace }
+
+.top { background: radial-gradient(900px 620px at 74% 62%, #5a0a30, #0d0e1c 74%) #0d0e1c; color: #fff; padding-bottom: 72px }
+.nav { display: flex; align-items: center; gap: 24px; padding: 20px 0; flex-wrap: wrap } .nav a { color: #fff; text-decoration: none; font-size: 16px } .nav a:hover { text-decoration: underline }
+.nav .name { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; margin-right: auto } .nav img { width: 32px; height: 32px }
+.hero { padding: 48px 0 44px } .hero h1 { font-size: clamp(36px, 6vw, 64px); max-width: 15ch } .hero p { color: #c9c9da; font-size: 19px; max-width: 54ch; margin: 18px 0 28px }
+.btn { display: inline-block; background: var(--pink); color: #fff; font-weight: 600; text-decoration: none; padding: 13px 24px; border-radius: 10px } .btn:hover { background: #c70542 }
+.facts { color: #c9c9da; font-size: 15px; margin-top: 16px }
+
+.demo { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; align-items: start } .pc { background: var(--alt); color: var(--ink); border-radius: 16px; padding: 18px; box-shadow: 0 18px 50px #0007 }
+.pc h3 { font-size: 15px; font-weight: 600; margin: 0 0 8px } .chats { list-style: none; margin: 0 0 16px; padding: 0; font-size: 15px; min-height: 76px } .chats li { padding: 6px 12px; border-left: 3px solid var(--line); color: var(--soft) }
+.chats .new { border-color: var(--pink); color: var(--ink); font-weight: 600; animation: in .5s ease-out } @keyframes in { from { opacity: 0; transform: translateX(-14px) } }
+.win { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px } .win b { display: block; font-size: 17px } .win small { color: var(--soft); font-size: 14px }
+.say { min-height: 78px; margin: 12px 0; font-size: 14px; color: var(--soft) } .say strong { display: block; font-size: 15px; color: var(--good) }
+.bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin-top: 10px } .bar i { display: block; height: 100%; width: 35%; background: var(--pink); animation: go 1s ease-in-out infinite alternate } @keyframes go { to { transform: translateX(186%) } }
+.win button { display: block; width: 100%; min-height: 46px; margin-top: 8px; font: inherit; font-size: 15px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer } .win button.main { background: var(--pink); border-color: transparent; color: #fff; font-weight: 600 } .win button:disabled { opacity: .6; cursor: default }
+.hint { color: #c9c9da; font-size: 15px; margin: 18px 0 0 } .hint button { font: inherit; color: #fff; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer }
+
+section { padding: 76px 0 } .alt { background: var(--alt) }
+dl { margin: 32px 0 0 } dl div { display: grid; grid-template-columns: 240px 1fr; gap: 24px; padding: 18px 0; border-top: 1px solid var(--line) } dt { font-weight: 600 } dd { margin: 0; color: var(--soft) }
+.steps { list-style: none; margin: 32px 0 0; padding: 0; max-width: 760px } .steps > li { margin-bottom: 28px } .steps h3 { font-size: 18px; margin: 0 0 6px } .steps p { color: var(--soft) }
+.cmd { display: flex; align-items: center; gap: 12px; background: #0d0e1c; border: 1px solid #ffffff1f; color: #f2f2f7; border-radius: 10px; padding: 8px 8px 8px 16px; margin-top: 10px } .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: 15px; padding: 6px 0 } .cmd button { font: inherit; font-size: 14px; min-width: 76px; min-height: 36px; border-radius: 7px; border: 1px solid #ffffff3d; background: transparent; color: #fff; cursor: pointer }
+.two { display: grid; grid-template-columns: 1fr 380px; gap: 56px; align-items: center } .two img { width: 100%; height: auto; border-radius: 16px; border: 1px solid var(--line) } .two ul { padding-left: 20px; color: var(--soft) } .two li { margin: 8px 0 }
+details { border-top: 1px solid var(--line); max-width: 760px } details:last-of-type { border-bottom: 1px solid var(--line) } .qs { margin-top: 28px } summary { cursor: pointer; font-weight: 600; padding: 16px 0 } details p { color: var(--soft); padding: 0 0 18px; max-width: 66ch }
+footer { background: #0d0e1c; color: #c9c9da; font-size: 15px; padding: 36px 0 } footer a { color: #fff } footer p + p { margin-top: 10px }
+@media (max-width: 800px) { .demo, .two { grid-template-columns: 1fr } .two { gap: 32px } dl div { grid-template-columns: 1fr; gap: 4px } section { padding: 56px 0 } .hero { padding: 28px 0 36px } }
+@media (max-width: 480px) { .nav { gap: 16px } .nav .name { width: 100% } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } * { animation: none !important } }
+</style>
+</head>
+<body>
+<header class="top"><div class="in">
+<nav class="nav"><a class="name" href="#top"><img src="icon.png" alt="">SessionFerry</a><a href="#install">Install</a><a href="#questions">Questions</a><a href="https://github.com/SuperQA-ai/sessionferry">GitHub</a></nav>
+<div class="hero" id="top">
+<h1>Switch computers. Keep the chat.</h1>
+<p>SessionFerry moves your Claude Code chats, and the code they belong to, between your computers. Send from one, get it on the other, and carry on where you stopped.</p>
+<a class="btn" href="#install">Install SessionFerry</a>
+<div class="facts">Free and open source. Windows, macOS and Linux.</div>
+</div>
+<div class="demo" id="demo">
+<div class="pc" data-name="Work laptop"><h3>Chats on your work laptop</h3><ul class="chats"><li class="new">Fix the checkout bug</li><li>Write the release notes</li></ul>
+<div class="win"><b>SessionFerry</b><small>This computer: Work laptop</small><div class="say" aria-live="polite">One chat hasn't been sent yet.</div><button class="main" data-do="send">Send from this computer</button><button data-do="get">Get the latest here</button></div></div>
+<div class="pc" data-name="MacBook"><h3>Chats on your MacBook</h3><ul class="chats"><li>Write the release notes</li></ul>
+<div class="win"><b>SessionFerry</b><small>This computer: MacBook</small><div class="say" aria-live="polite">Nothing new from your work laptop yet.</div><button data-do="send">Send from this computer</button><button data-do="get">Get the latest here</button></div></div>
+</div>
+<p class="hint" id="hint">This is a demo you can click. Start with Send on the work laptop.</p>
+</div></header>
+
+<main>
+<section><div class="in">
+<h2>Everything you were working on comes along</h2>
+<p class="lead">Copying Claude's folder to another computer isn't enough. The app keeps a separate record of every chat, tied to your old folder paths, so the sidebar stays empty. SessionFerry moves both and fixes the paths.</p>
+<dl>
+<div><dt>Your chats</dt><dd>The full history, with titles and their place in the app's sidebar.</dd></div>
+<div><dt>Your code</dt><dd>Uncommitted work, Git history and branches, and files like <code>.env</code>. Folders your tools recreate, such as <code>node_modules</code>, stay behind.</dd></div>
+<div><dt>What Claude knows</dt><dd>Memory notes, your <code>CLAUDE.md</code>, commands, agents and skills.</dd></div>
+<div><dt>Changes on both computers</dt><dd>If you continued the same chat on both, you keep both versions. If you edited the same file, the latest edit is used and the other one is saved.</dd></div>
+</dl>
+</div></section>
+
+<section class="alt"><div class="in">
+<h2>It stays yours</h2>
+<p class="lead">Your chats and code are encrypted on your computer, then go to a private repository in your own GitHub account. There is no SessionFerry server, and nothing leaves your computer until you click. The code is open, so anyone can check that. It hasn't had an independent security review.</p>
+</div></section>
+
+<section id="install"><div class="in">
+<h2>Install it on each computer</h2>
+<p class="lead">You need Claude Code, a GitHub account and <a href="https://cli.github.com">GitHub's command line tool</a>. On Windows, you also need <a href="https://git-scm.com/downloads/win">Git for Windows</a>.</p>
+<ol class="steps">
+<li><h3>1. Sign in to GitHub</h3><p>In a terminal. Use the same account on every computer.</p><div class="cmd"><code>gh auth login</code><button>Copy</button></div></li>
+<li><h3>2. Add the plugin</h3><p>In Claude Code, one line at a time.</p><div class="cmd"><code>/plugin marketplace add SuperQA-ai/sessionferry</code><button>Copy</button></div><div class="cmd"><code>/plugin install sessionferry@sessionferry</code><button>Copy</button></div></li>
+<li><h3>3. Open the window</h3><p>This also puts an icon on your Desktop. Click Set up with GitHub, then choose a passphrase and use the same one on your other computers.</p><div class="cmd"><code>/sessionferry:open</code><button>Copy</button></div></li>
+</ol>
+</div></section>
+
+<section class="alt"><div class="in two">
+<div><h2>You choose the folders</h2>
+<p class="lead">Every folder you've used Claude Code in syncs. Click All folders in the window to change that.</p>
+<ul><li>Untick a folder to keep it on this computer.</li><li>Add a folder you haven't used Claude in.</li><li>Choose where a folder goes when your computers are laid out differently, for example <code>D:\work</code> to <code>~/work</code>.</li></ul></div>
+<img src="folders.png" width="960" height="1180" loading="lazy" alt="The All folders list, with a tick box for each folder and a Choose button for one that needs a place">
+</div></section>
+
+<section id="questions"><div class="in">
+<h2>Questions</h2>
+<div class="qs">
+<details><summary>Can GitHub read my chats?</summary><p>No. Everything is encrypted with AES-256 first, with a key made from your passphrase. GitHub can see how many files there are, their sizes and when they change.</p></details>
+<details><summary>What if I forget the passphrase?</summary><p>It can't be recovered. You start again with a new repository. Your chats and code are still on your computers.</p></details>
+<details><summary>Does every sync make a new repository?</summary><p>No. One private repository, <code>sessionferry-data</code>, is made when you set up the first computer. Every sync and every computer uses it.</p></details>
+<details><summary>Why does Claude have to close when I get the latest?</summary><p>The app keeps its list of chats in memory, so new ones only show after it restarts. You can send while Claude is open.</p></details>
+<details><summary>Does it sync by itself?</summary><p>No. Click Send before you leave one computer, and Get when you start on the other.</p></details>
+<details><summary>I only want to move to a new laptop once. Can I?</summary><p>Yes. Run <code>/sessionferry:export</code> on the old computer and <code>/sessionferry:import</code> on the new one. <a href="https://github.com/SuperQA-ai/sessionferry/blob/main/docs/guide.md#move-your-sessions">Read how to move</a></p></details>
+<details><summary>Is it made by Anthropic?</summary><p>No. It's an unofficial tool by SuperQA. It relies on how Claude stores chats today, which isn't documented and could change in any update. It's new, so keep your old computer until you've checked the new one. It has synced a real Windows laptop with a real Mac. Linux has only been tested automatically so far.</p></details>
+</div></div></section>
+</main>
+
+<footer><div class="in"><p><a href="https://github.com/SuperQA-ai/sessionferry">Code on GitHub</a> &nbsp; <a href="https://github.com/SuperQA-ai/sessionferry/blob/main/docs/guide.md">Full guide</a> &nbsp; <a href="https://github.com/SuperQA-ai/sessionferry/issues">Report a problem</a></p><p>Made by <a href="https://superqa.ai">SuperQA</a>. MIT License. Not made or supported by Anthropic. Claude is a trademark of Anthropic.</p></div></footer>
+
+<script>
+const hint = document.getElementById('hint'), first = document.getElementById('demo').innerHTML;
+let sent = false, got = false, busy = false;
+const el = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; return e };
+function wire() {
+  const [work, mac] = document.querySelectorAll('.pc'), all = [work, mac].flatMap(p => [...p.querySelectorAll('button')]);
+  const button = (p, what) => p.querySelector('[data-do=' + what + ']'), say = (p, title, ...lines) => p.querySelector('.say').replaceChildren(...(title ? [el('strong', title)] : []), ...lines.map(t => el('div', t)));
+  const main = (p, what) => { for (const b of p.querySelectorAll('button')) b.className = b.dataset.do === what ? 'main' : '' };
+  for (const p of [work, mac]) for (const what of ['send', 'get']) button(p, what).onclick = () => {
+    if (busy) return; busy = true;
+    const bar = el('div', '', 'bar'), new1 = what === 'send' ? p === work && !sent : p === mac && sent && !got; bar.append(el('i', ''));
+    say(p, '', what === 'send' ? 'Encrypting and sending…' : 'Getting the latest…'); p.querySelector('.say').append(bar); all.forEach(b => b.disabled = true);
+    setTimeout(() => {
+      busy = false; all.forEach(b => b.disabled = false);
+      if (what === 'send') { say(p, 'Sent. You can switch computers now.', ...(new1 ? ['Sent chats and notes: 1 changed file', 'Sent code: 3 changed files'] : ['Nothing had changed.'])) }
+      else { say(p, new1 ? 'You\'re up to date. Claude is opening.' : 'You\'re up to date.', ...(new1 ? ['Got chats and notes: 1 new conversation', 'Got code: 3 files, git history of 1'] : ['Nothing had changed.'])) }
+      if (new1 && what === 'send') { sent = true; say(mac, '', 'Work laptop synced just now.'); main(mac, 'get'); main(work, ''); hint.textContent = 'Now click Get the latest here on the MacBook.' }
+      if (new1 && what === 'get') { got = true; main(mac, ''); mac.querySelector('.chats').prepend(el('li', 'Fix the checkout bug', 'new')); const again = el('button', 'Start again'); again.onclick = () => { sent = got = false; document.getElementById('demo').innerHTML = first; hint.textContent = 'Start with Send on the work laptop.'; wire() }; hint.replaceChildren('The chat is on the MacBook now, with its code. ', again) }
+    }, 1300);
+  };
+}
+wire();
+for (const b of document.querySelectorAll('.cmd button')) b.onclick = async () => { const c = b.previousElementSibling; try { await navigator.clipboard.writeText(c.textContent); b.textContent = 'Copied' } catch (e) { getSelection().selectAllChildren(c); b.textContent = 'Selected' } setTimeout(() => b.textContent = 'Copy', 1600) };
+</script>
+</body></html>
