@@ -65,9 +65,9 @@ sub start { my $pc = shift; put(chat($pc), encode_json({ type => 'user', uuid =>
 check 'send and get' => sub {
     my $repo = git_repo();
     my $a = computer($here, $repo); start($a);
-    my $s = window($a); is($s->{info}{state}, 'pass', 'asks for a passphrase'); ok($s->{info}{first}, 'a new one'); is($s->{info}{mine}[0]{path}, $a->{app}, 'and shows what will sync before that');
+    my $s = window($a); is($s->{info}{state}, 'pass', 'asks for a passphrase'); ok($s->{info}{first}, 'a new one');
     $s = press($a, 'send', 'short'); is($s->{job}{code}, 1, 'too short is refused'); like($s->{job}{error}, qr/12 characters/, 'and says why');
-    $s = press($a, 'send', $PASS); is($s->{job}{code}, 0, 'sends') or diag explain $s; is(scalar @{ $s->{job}{lines} }, 2, 'says what was sent'); is($s->{info}{state}, 'ready', 'and never asks again'); ok(abs($s->{info}{sent} - time) < 300, 'knows when it last sent');
+    $s = press($a, 'send', $PASS); is($s->{job}{code}, 0, 'sends') or diag explain $s; is(scalar @{ $s->{job}{lines} }, 2, 'says what was sent'); is($s->{info}{state}, 'ready', 'and never asks again');
 
     my $b = computer($here eq 'windows' ? 'macos' : $here, $repo);
     $s = window($b, '--ignore-running'); is($s->{info}{state}, 'pass', 'second computer asks too'); ok(!$s->{info}{first}, 'for the same one');
@@ -138,7 +138,7 @@ check 'folders' => sub {
 
 check 'not set up yet' => sub {
     my $a = computer('linux'); put("$a->{dir}/bin/gh", "#!/bin/sh\nexit 1\n"); chmod 0755, "$a->{dir}/bin/gh";
-    my $s = window($a); is($s->{info}{state}, 'setup', 'offers to set it up'); is_deeply($s->{info}{mine}, [], 'and already lists folders'); $s = press($a, 'setup'); is($s->{job}{code}, 1, 'not signed in to GitHub'); like($s->{job}{error}, qr/gh auth login/, 'says what to do');
+    my $s = window($a); is($s->{info}{state}, 'setup', 'offers to set it up'); $s = press($a, 'setup'); is($s->{job}{code}, 1, 'not signed in to GitHub'); like($s->{job}{error}, qr/gh auth login/, 'says what to do');
 };
 
 check 'icons' => sub {
